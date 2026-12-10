@@ -183,6 +183,8 @@ examples/            # Gramáticas históricas reales en DSL (Hito 5)
 - **Hito 4 (Completado)**: CLI con `clap` (`run`, `trace`, `compare`), `Word::to_compact` y exportación determinista a texto plano, Markdown y JSON (serializado a mano, sin `serde`).
 - **Hito 5 (Completado)**: Expresividad fonológica — restricciones y mutaciones de acento (`StressMatch`, `StressUpdate`, `LiteralStress`), variables de asimilación/disimilación $\alpha$, entornos múltiples (`|`) y elementos opcionales (`(X)`), más gramáticas históricas reales en `examples/` verificadas por integración.
 - **Hito 6 (Completado)**: Reconstrucción comparativa — módulo `src/comparative/` (`std`-only, aritmética entera exacta) con distancia fonológica sobre `FeatureBundle`, alineamiento determinista por pares y múltiple, extracción de tablas de correspondencias sonoras regulares y verificación de protoformas contra un `DialectTree`, más los subcomandos CLI `align`, `correspondences` y `verify`.
+- **Hito 7 (Planificado)**: Reconstrucción automática de protoformas — inferencia determinista de proto-segmentos por columna minimizando distancia entera sobre `FeatureBundle` (sin árbol o guiada por `DialectTree`), generación y ranking de hipótesis `*proto` validadas contra `verify_proto`, y subcomando CLI `reconstruct`.
+- **Hito 8 (Planificado)**: Estructura silábica y fonología prosódica — silabificación determinista por sonoridad (*Maximal Onset*), fronteras silábicas `.` en contextos, consultas de peso silábico y reglas de asignación/desplazamiento de acento.
 
 ## Lenguaje DSL y tokenizador maximal munch (`src/dsl/`)
 
@@ -473,7 +475,7 @@ rule unstressed_syncope:
 ### Verificación de protoformas contra un `DialectTree` (`src/comparative/verify.rs`)
 - **`ProtoHypothesis`**:
   - `ProtoHypothesis::new(id: impl Into<String>, proto: Word, from_stage: Option<String>, attested: BTreeMap<String, Word>) -> Result<Self, ComparativeError>`.
-  - Valida que `id` no sea vacío (`EmptyHypothesisId`) y que `attested` tenga al menos una etapa atestiguada (`EmptyAttestedSet`) con nombres de etapa no vacíos.
+  - Valida que `id` no sea vacío (`EmptyHypothesisId`), que `from_stage` (si es `Some`) y todos los nombres de etapa en `attested` no sean vacíos (`EmptyVarietyId`), y que `attested` tenga al menos una etapa atestiguada (`EmptyAttestedSet`).
 - **`VerifyConfig` (`Copy`, `Eq`, `Default`)**:
   - `pub weights: DistanceWeights` (por defecto `DistanceWeights::default()`).
   - `pub ignore_stress: bool` (por defecto `false`: la coincidencia exacta exige igualdad completa incluyendo `Stress`; cuando es `true`, la comparación ignora `Stress` y el alineamiento usa peso de acento `0`).
@@ -793,7 +795,7 @@ JSON válido conforme a RFC 8259 generado a mano de forma determinista (indentac
   - `CompareRequiresDialectTree`: `compare` se invocó sobre un archivo sin bloques `stage`.
   - `VerifyRequiresDialectTree` (Hito 6): `verify` se invocó sobre un archivo sin bloques `stage`.
   - `DuplicateStageSelection(String)`: etapa repetida en `--stages`.
-  - `UnknownStage(String)`: etapa solicitada en `--stage` o `--stages` inexistente en el árbol.
+  - `UnknownStage(String)`: etapa solicitada en `--stage`, `--stages` o `--from-stage` inexistente en el árbol.
   - `StdinConflict`: `<RULES>` es `-` y la entrada de palabras/cognados/hipótesis también requiere `stdin`.
   - `Comparative(ComparativeError)` (Hito 6): error de validación o evaluación en `src/comparative/`.
   - `InvalidTable { path: String, line: usize, message: String }` (Hito 6): cabecera o fila inválida en una tabla TSV de cognados o hipótesis.

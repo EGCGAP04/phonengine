@@ -1134,4 +1134,26 @@ fn verify_command_supports_root_intermediate_ignore_stress_and_check_exit_codes(
     );
     assert_eq!(flat_err.status.code(), Some(1));
     assert!(stderr_str(&flat_err).contains("`verify` requires a rules file with `stage` blocks"));
+
+    // 4. `verify --check -o <PATH>` on a mismatch with CRLF line endings and a trailing empty
+    // omitted stage cell writes the full report file and exits 1 with empty stderr.
+    let crlf_tsv = "id\tproto\tattic\tdoric\r\nregion\tgʰˈoːraː\tkʰˈoːreː\t\r\n";
+    let report_path = dir.path.join("verify_mismatch_report.txt");
+    let out_file_check = run_cli(
+        &[
+            "verify",
+            rules,
+            "-",
+            "--check",
+            "-o",
+            report_path.to_str().expect("utf8 path"),
+        ],
+        Some(crlf_tsv),
+    );
+    assert_eq!(out_file_check.status.code(), Some(1));
+    assert!(stdout_str(&out_file_check).is_empty());
+    assert!(stderr_str(&out_file_check).is_empty());
+    let written_report = fs::read_to_string(&report_path).expect("read written report");
+    assert!(written_report.contains("[MISMATCH] region: *gʰˈoːraː (from: pie, 0/1, distance: 6)"));
+    assert!(written_report.contains("predicted kʰˈoːraː != attested kʰˈoːreː (distance: 6)"));
 }

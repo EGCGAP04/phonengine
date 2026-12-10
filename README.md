@@ -131,6 +131,8 @@ cargo run -- verify examples/pie_to_greek.phon tests/fixtures/greek_hypotheses.t
 - [x] **M4**: CLI (`src/cli/`) with `clap` and Markdown/JSON export.
 - [x] **M5**: Phonological expressiveness (stress-aware rules, alpha feature variables, multi-context/optional environments, and historical grammar examples).
 - [x] **M6**: Comparative reconstruction (feature-based cognate alignment, sound correspondence tables, and proto-form verification).
+- [ ] **M7**: Automated proto-form reconstruction (feature-based proto-segment inference, ranked `*proto` candidates verified against `DialectTree`, and CLI `reconstruct`).
+- [ ] **M8**: Syllable structure and prosodic phonology (sonority-based syllabification, syllable boundary contexts, syllable weight queries, and stress assignment rules).
 
 ## License
 
