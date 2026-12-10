@@ -1,9 +1,18 @@
 //! PhonEngine: deterministic phonological evolution and comparative reconstruction engine.
 
+pub mod comparative;
 pub mod dsl;
 pub mod engine;
 pub mod phonology;
 
+pub use comparative::{
+    AlignedPair, BatchVerification, CognateSet, ComparativeError, CorrespondenceConfig,
+    CorrespondenceEntry, CorrespondenceOccurrence, CorrespondenceTable, DistanceWeights,
+    MultiAlignment, PairwiseAlignment, ProtoHypothesis, ProtoVerification, ReflexComparison,
+    SegmentContext, VerifyConfig, WordPosition, align_cognates, align_pair,
+    extract_correspondences, feature_distance, manner_distance, segment_distance, verify_proto,
+    verify_proto_batch,
+};
 pub use dsl::{
     DslError, DslErrorKind, Program, Span, TokenizeError, TokenizeErrorKind, parse_program,
     tokenize_word,

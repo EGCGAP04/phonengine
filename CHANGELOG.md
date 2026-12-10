@@ -9,6 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - Milestone 6 specification in `SPEC.md` defining the `std`-only `src/comparative/` module (exact integer feature distance over `FeatureBundle`, deterministic pairwise Needleman-Wunsch and progressive Sum-of-Pairs multiple cognate alignment, regular sound-correspondence tables, proto-form verification against a `DialectTree` with `derive_from_stage` and optional `ignore_stress`, and `ComparativeError`) plus the CLI subcommands `align`, `correspondences`, and `verify` (with TSV input tables, deterministic `text`/`markdown`/`json` formats, `--check`, and `CliError` extensions).
+- `DialectTree::derive_from_stage` in `src/engine/dialect.rs` to derive intermediate proto-forms across strict descendants without re-applying the starting stage's own rules.
+- `std`-only comparative reconstruction module (`src/comparative/`, re-exported from `src/lib.rs`) implementing exact integer phonological distance (`DistanceWeights`, `manner_distance`, `feature_distance`, `segment_distance`), deterministic Needleman-Wunsch pairwise alignment (`align_pair`), float-free `u128` UPGMA + exact Sum-of-Pairs progressive multiple alignment (`CognateSet`, `MultiAlignment`, `align_cognates`), regular sound-correspondence table extraction (`CorrespondenceTable`, `extract_correspondences`), proto-form verification against a `DialectTree` (`ProtoHypothesis`, `VerifyConfig`, `verify_proto`, `verify_proto_batch`), `ComparativeError`, unit tests, and external integration tests (`tests/comparative.rs`) against the bundled Romance and Greek historical grammars.
 
 ## [0.2.0] - 2026-11-27
 

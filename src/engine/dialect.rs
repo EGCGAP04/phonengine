@@ -431,6 +431,91 @@ impl DialectTree {
             leaves,
         })
     }
+
+    /// Derives `word_at_stage` across the subtree rooted at `start_stage`, treating `word_at_stage`
+    /// as the form already produced at `start_stage` and applying rules only on strict descendants.
+    ///
+    /// # Errors
+    ///
+    /// - [`EngineError::UnknownStage`] if `start_stage` does not exist in this tree.
+    /// - [`EngineError::StageFailed`] wrapping the first error emitted while applying a
+    ///   descendant stage's rules.
+    pub fn derive_from_stage(
+        &self,
+        word_at_stage: &Word,
+        start_stage: &str,
+        inventory: &Inventory,
+    ) -> Result<TreeDerivation, EngineError> {
+        let Some(start_node) = self.nodes.get(start_stage) else {
+            return Err(EngineError::UnknownStage(start_stage.to_owned()));
+        };
+
+        let mut stages = BTreeMap::new();
+        let mut ancestry_paths = BTreeMap::new();
+        let start_id = start_node.id.clone();
+        let start_path = vec![start_id.clone()];
+
+        stages.insert(
+            start_id.clone(),
+            StageTrace {
+                stage_id: start_node.id.clone(),
+                stage_name: start_node.name.clone(),
+                trace: DerivationTrace::new(
+                    word_at_stage.clone(),
+                    Vec::new(),
+                    word_at_stage.clone(),
+                ),
+            },
+        );
+        ancestry_paths.insert(start_id.clone(), start_path.clone());
+
+        let mut stack = Vec::new();
+        if let Some(child_ids) = self.children.get(&start_id) {
+            for child_id in child_ids.iter().rev() {
+                stack.push((child_id.clone(), word_at_stage.clone(), start_path.clone()));
+            }
+        }
+
+        while let Some((stage_id, stage_input, mut path)) = stack.pop() {
+            let Some(node) = self.nodes.get(&stage_id) else {
+                return Err(EngineError::UnknownStage(stage_id));
+            };
+            let trace = derive(&stage_input, &node.rules, inventory)
+                .map_err(|err| stage_failed(&stage_id, err))?;
+            let stage_output = trace.final_word().clone();
+            path.push(stage_id.clone());
+
+            stages.insert(
+                stage_id.clone(),
+                StageTrace {
+                    stage_id: node.id.clone(),
+                    stage_name: node.name.clone(),
+                    trace,
+                },
+            );
+            ancestry_paths.insert(stage_id.clone(), path.clone());
+
+            if let Some(child_ids) = self.children.get(&stage_id) {
+                for child_id in child_ids.iter().rev() {
+                    stack.push((child_id.clone(), stage_output.clone(), path.clone()));
+                }
+            }
+        }
+
+        let leaves = stages
+            .keys()
+            .filter(|id| self.children.get(*id).is_none_or(Vec::is_empty))
+            .cloned()
+            .collect();
+
+        Ok(TreeDerivation {
+            root_id: start_id,
+            initial: word_at_stage.clone(),
+            stages,
+            ancestry_paths,
+            leaves,
+        })
+    }
 }
 
 /// Wraps an error raised by the rules of `stage_id` in [`EngineError::StageFailed`].
@@ -774,6 +859,84 @@ mod tests {
         );
         // Stages before the failing one still derive normally.
         assert!(tree.derive_stage(&word, "pie", &inv).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn derive_from_stage_skips_start_stage_rules_and_derives_only_subtree()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let inv = greek_inventory()?;
+        // Stage `proto_greek` turns `aː > a` (synthetic rule to prove start_stage rules do NOT re-run),
+        // `attic` raises `aː > eː`, `ionic` keeps `aː`, and sibling `doric` is outside `proto_greek`.
+        let proto_rule = Rule::new(
+            "shorten",
+            "Shorten",
+            vec![Pattern::Literal("aː".to_owned())],
+            vec![ReplacementItem::Literal("a".to_owned())],
+            vec![],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        let attic_rule = Rule::new(
+            "a_raising",
+            "Attic raising",
+            vec![Pattern::Literal("aː".to_owned())],
+            vec![ReplacementItem::Literal("eː".to_owned())],
+            vec![],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        let tree = DialectTree::new(vec![
+            DialectNode::new("pie", "PIE", None, vec![]),
+            DialectNode::new(
+                "proto_greek",
+                "Proto-Greek",
+                Some("pie".to_owned()),
+                vec![proto_rule],
+            ),
+            DialectNode::new(
+                "attic",
+                "Attic",
+                Some("proto_greek".to_owned()),
+                vec![attic_rule],
+            ),
+            DialectNode::new("ionic", "Ionic", Some("proto_greek".to_owned()), vec![]),
+            DialectNode::new("doric", "Doric", Some("pie".to_owned()), vec![]),
+        ])?;
+
+        let word = Word::from_spaced("t aː", &inv)?;
+        let sub = tree.derive_from_stage(&word, "proto_greek", &inv)?;
+
+        assert_eq!(sub.root_id(), "proto_greek");
+        assert_eq!(sub.initial(), &word);
+        // `proto_greek`'s own rule was NOT re-applied.
+        assert_eq!(sub.word_at("proto_greek"), Some(&word));
+        assert!(
+            sub.stages()
+                .get("proto_greek")
+                .is_some_and(|st| st.trace().steps().is_empty())
+        );
+        // Strict descendants ran their rules on `word`.
+        assert_eq!(
+            sub.word_at("attic").map(Word::to_spaced).as_deref(),
+            Some("t eː")
+        );
+        assert_eq!(
+            sub.word_at("ionic").map(Word::to_spaced).as_deref(),
+            Some("t aː")
+        );
+        // Ancestors and siblings outside the subtree are absent.
+        assert_eq!(sub.word_at("pie"), None);
+        assert_eq!(sub.word_at("doric"), None);
+        assert_eq!(
+            sub.leaf_outcomes().keys().copied().collect::<Vec<_>>(),
+            vec!["attic", "ionic"]
+        );
+        // Unknown start stage returns UnknownStage.
+        assert_eq!(
+            tree.derive_from_stage(&word, "missing", &inv),
+            Err(EngineError::UnknownStage("missing".to_owned()))
+        );
         Ok(())
     }
 }

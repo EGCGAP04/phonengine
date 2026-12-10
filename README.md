@@ -8,7 +8,7 @@ Deterministic phonological evolution and comparative reconstruction engine writt
 - **General N -> M rules**: supports deletion (`1 -> 0`), epenthesis (`0 -> 1`), diphthongization (`1 -> 2`), compensatory lengthening (`2 -> 1`), and metathesis (`2 -> 2`).
 - **Noise-free traceability**: every derivation produces an immutable `DerivationTrace` recording only steps where the word actually changed.
 - **Strict determinism**: core structures and serialization rely exclusively on `BTreeMap`, `BTreeSet`, and `Vec` (never `HashMap` or `HashSet`).
-- **`std`-only core**: `phonology`, `engine`, and `dsl` depend solely on the Rust standard library. External crates are restricted to `clap` in the CLI (`src/cli/`).
+- **`std`-only core**: `phonology`, `engine`, `dsl`, and `comparative` depend solely on the Rust standard library. External crates are restricted to `clap` in the CLI (`src/cli/`).
 
 See [`SPEC.md`](SPEC.md) for the full technical specification.
 
@@ -74,6 +74,13 @@ cargo run -- compare examples/pie_to_greek.phon --stages attic,ionic,doric sˈa�
 │   │   ├── error.rs
 │   │   ├── format.rs
 │   │   └── mod.rs
+│   ├── comparative/
+│   │   ├── align.rs
+│   │   ├── correspondence.rs
+│   │   ├── distance.rs
+│   │   ├── error.rs
+│   │   ├── mod.rs
+│   │   └── verify.rs
 │   ├── dsl/
 │   │   ├── error.rs
 │   │   ├── lexer.rs
@@ -97,6 +104,7 @@ cargo run -- compare examples/pie_to_greek.phon --stages attic,ionic,doric sˈa�
 │       └── segment.rs
 └── tests/
     ├── cli.rs
+    ├── comparative.rs
     ├── dialect_tree.rs
     ├── dsl_mvp.rs
     ├── examples.rs
