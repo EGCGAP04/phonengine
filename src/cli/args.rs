@@ -55,6 +55,23 @@ pub struct CommonArgs {
     pub output: Option<PathBuf>,
 }
 
+/// Shared word-parsing and export options for comparative subcommands (`align`,
+/// `correspondences`, `verify`).
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct ExportArgs {
+    /// Parse inputs and format outputs as space-separated segments.
+    #[arg(long)]
+    pub spaced: bool,
+
+    /// Output format.
+    #[arg(short = 'f', long = "format", value_enum, default_value_t = OutputFormat::Text)]
+    pub format: OutputFormat,
+
+    /// Write output to a UTF-8 file instead of stdout.
+    #[arg(short = 'o', long = "output", value_name = "PATH")]
+    pub output: Option<PathBuf>,
+}
+
 /// Available `phonengine` CLI subcommands.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum Command {
@@ -89,6 +106,70 @@ pub enum Command {
         /// Common rule, input, and export options.
         #[command(flatten)]
         common: CommonArgs,
+    },
+
+    /// Align cognate forms using phonological feature distance.
+    Align {
+        /// Path to the DSL rules file declaring the segment inventory (or '-' for stdin).
+        rules: PathBuf,
+
+        /// Positional forms to align (`WORD` or `VARIETY=WORD`; mutually exclusive with --cognates).
+        #[arg(conflicts_with = "cognates")]
+        forms: Vec<String>,
+
+        /// Path to a UTF-8 TSV table of cognate sets (`id\tvar1\tvar2...`).
+        #[arg(short = 'c', long = "cognates", value_name = "PATH")]
+        cognates: Option<PathBuf>,
+
+        /// Word-parsing and output export options.
+        #[command(flatten)]
+        export: ExportArgs,
+    },
+
+    /// Extract regular sound-correspondence tables from aligned cognate sets.
+    Correspondences {
+        /// Path to the DSL rules file declaring the segment inventory (or '-' for stdin).
+        rules: PathBuf,
+
+        /// Path to a UTF-8 TSV table of cognate sets (or '-' for stdin).
+        cognates: PathBuf,
+
+        /// Minimum occurrence count required to classify a correspondence as regular.
+        #[arg(long = "min-freq", value_name = "N", default_value_t = 2)]
+        min_freq: usize,
+
+        /// Exclude identity correspondences where all varieties share the same segment.
+        #[arg(long = "no-identity")]
+        no_identity: bool,
+
+        /// Word-parsing and output export options.
+        #[command(flatten)]
+        export: ExportArgs,
+    },
+
+    /// Verify candidate proto-forms against a dialect tree.
+    Verify {
+        /// Path to the DSL rules file defining a dialect tree (or '-' for stdin).
+        rules: PathBuf,
+
+        /// Path to a UTF-8 TSV table of proto-form hypotheses (or '-' for stdin).
+        hypotheses: PathBuf,
+
+        /// Optional ancestor stage ID to start verification from (defaults to tree root).
+        #[arg(long = "from-stage", value_name = "STAGE_ID")]
+        from_stage: Option<String>,
+
+        /// Ignore prosodic stress when checking exact reflex matches.
+        #[arg(long = "ignore-stress")]
+        ignore_stress: bool,
+
+        /// Exit with code 1 after writing the report if any hypothesis mismatches.
+        #[arg(long)]
+        check: bool,
+
+        /// Word-parsing and output export options.
+        #[command(flatten)]
+        export: ExportArgs,
     },
 }
 
@@ -229,5 +310,98 @@ mod tests {
 
         let unknown_flag = Cli::try_parse_from(["phonengine", "run", "rules.phon", "--bogus"]);
         assert!(unknown_flag.is_err());
+    }
+
+    #[test]
+    fn parses_comparative_subcommands_and_rejects_align_conflicts() -> Result<(), clap::Error> {
+        let align_pos = Cli::try_parse_from([
+            "phonengine",
+            "align",
+            "romance.phon",
+            "-f",
+            "json",
+            "italian=vˈita",
+            "spanish=vˈida",
+        ])?;
+        assert_eq!(
+            align_pos.command,
+            Command::Align {
+                rules: PathBuf::from("romance.phon"),
+                forms: vec!["italian=vˈita".to_owned(), "spanish=vˈida".to_owned()],
+                cognates: None,
+                export: ExportArgs {
+                    spaced: false,
+                    format: OutputFormat::Json,
+                    output: None,
+                },
+            }
+        );
+
+        let align_conflict = Cli::try_parse_from([
+            "phonengine",
+            "align",
+            "romance.phon",
+            "--cognates",
+            "cog.tsv",
+            "vˈita",
+            "vˈida",
+        ]);
+        assert!(align_conflict.is_err());
+
+        let corr = Cli::try_parse_from([
+            "phonengine",
+            "correspondences",
+            "romance.phon",
+            "cog.tsv",
+            "--min-freq",
+            "3",
+            "--no-identity",
+            "--spaced",
+            "-f",
+            "markdown",
+        ])?;
+        assert_eq!(
+            corr.command,
+            Command::Correspondences {
+                rules: PathBuf::from("romance.phon"),
+                cognates: PathBuf::from("cog.tsv"),
+                min_freq: 3,
+                no_identity: true,
+                export: ExportArgs {
+                    spaced: true,
+                    format: OutputFormat::Markdown,
+                    output: None,
+                },
+            }
+        );
+
+        let verify = Cli::try_parse_from([
+            "phonengine",
+            "verify",
+            "greek.phon",
+            "hyps.tsv",
+            "--from-stage",
+            "proto_greek",
+            "--ignore-stress",
+            "--check",
+            "-o",
+            "report.txt",
+        ])?;
+        assert_eq!(
+            verify.command,
+            Command::Verify {
+                rules: PathBuf::from("greek.phon"),
+                hypotheses: PathBuf::from("hyps.tsv"),
+                from_stage: Some("proto_greek".to_owned()),
+                ignore_stress: true,
+                check: true,
+                export: ExportArgs {
+                    spaced: false,
+                    format: OutputFormat::Text,
+                    output: Some(PathBuf::from("report.txt")),
+                },
+            }
+        );
+        Ok(())
     }
 }

@@ -874,3 +874,264 @@ rule R_ESC "a|b \"q\" \\s":
         )
     );
 }
+
+#[test]
+fn align_command_supports_positional_cognates_tsv_spaced_and_all_formats() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let romance_rules = manifest_dir.join("examples").join("latin_to_romance.phon");
+    let romance_tsv = manifest_dir
+        .join("tests")
+        .join("fixtures")
+        .join("romance_cognates.tsv");
+    let rules = romance_rules.to_str().expect("utf8 path");
+    let tsv = romance_tsv.to_str().expect("utf8 path");
+
+    // 1. Positional labeled forms in JSON format.
+    let pos_json = run_cli(
+        &[
+            "align",
+            rules,
+            "-f",
+            "json",
+            "italian=vˈita",
+            "spanish=vˈida",
+            "french=vˈiə",
+        ],
+        None,
+    );
+    assert!(
+        pos_json.status.success(),
+        "stderr: {}",
+        stderr_str(&pos_json)
+    );
+    let pos_out = stdout_str(&pos_json);
+    assert!(pos_out.contains("\"command\": \"align\""));
+    assert!(pos_out.contains("\"varieties\": [\"french\", \"italian\", \"spanish\"]"));
+    assert!(pos_out.contains("\"cost\": 30"));
+    assert!(pos_out.contains("{ \"french\": null, \"italian\": \"t\", \"spanish\": \"d\" }"));
+
+    // 2. Positional unlabeled forms in `--spaced` Markdown mode.
+    let spaced_md = run_cli(
+        &[
+            "align",
+            rules,
+            "--spaced",
+            "-f",
+            "markdown",
+            "v ˈi t a",
+            "v ˈi d a",
+        ],
+        None,
+    );
+    assert!(
+        spaced_md.status.success(),
+        "stderr: {}",
+        stderr_str(&spaced_md)
+    );
+    let md_out = stdout_str(&spaced_md);
+    assert!(md_out.contains("## alignment (cost: 2)"));
+    assert!(md_out.contains("| w1 | v | ˈi | t | a |"));
+    assert!(md_out.contains("| w2 | v | ˈi | d | a |"));
+
+    // 3. Batch `--cognates` TSV in plain text.
+    let tsv_text = run_cli(&["align", rules, "--cognates", tsv], None);
+    assert!(
+        tsv_text.status.success(),
+        "stderr: {}",
+        stderr_str(&tsv_text)
+    );
+    let text_out = stdout_str(&tsv_text);
+    assert!(text_out.contains("life (cost: 30)"));
+    assert!(text_out.contains("stone (cost:"));
+    assert!(text_out.contains("moon (cost:"));
+
+    // 4. Error exit codes: fewer than 2 forms, stdin conflict, and clap conflict.
+    let too_few = run_cli(&["align", rules, "vˈita"], None);
+    assert_eq!(too_few.status.code(), Some(1));
+    assert!(stderr_str(&too_few).starts_with("error: "));
+
+    let stdin_conflict = run_cli(&["align", "-"], Some(""));
+    assert_eq!(stdin_conflict.status.code(), Some(1));
+    assert!(stderr_str(&stdin_conflict).contains("stdin"));
+
+    let clap_conflict = run_cli(&["align", rules, "--cognates", tsv, "vˈita", "vˈida"], None);
+    assert_eq!(clap_conflict.status.code(), Some(2));
+}
+
+#[test]
+fn correspondences_command_extracts_romance_tables_and_handles_filters() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let romance_rules = manifest_dir.join("examples").join("latin_to_romance.phon");
+    let romance_tsv = manifest_dir
+        .join("tests")
+        .join("fixtures")
+        .join("romance_cognates.tsv");
+    let rules = romance_rules.to_str().expect("utf8 path");
+    let tsv = romance_tsv.to_str().expect("utf8 path");
+
+    // 1. Plain text filtered to non-identity correspondences.
+    let corr_text = run_cli(&["correspondences", rules, tsv, "--no-identity"], None);
+    assert!(
+        corr_text.status.success(),
+        "stderr: {}",
+        stderr_str(&corr_text)
+    );
+    let text_out = stdout_str(&corr_text);
+    assert!(text_out.contains("french"));
+    assert!(text_out.contains("italian"));
+    assert!(text_out.contains("spanish"));
+    assert!(text_out.contains("fate, life, stone"));
+    assert!(text_out.contains("moon, wall"));
+
+    // 2. Markdown export.
+    let corr_md = run_cli(
+        &[
+            "correspondences",
+            rules,
+            tsv,
+            "--no-identity",
+            "-f",
+            "markdown",
+        ],
+        None,
+    );
+    assert!(corr_md.status.success(), "stderr: {}", stderr_str(&corr_md));
+    let md_out = stdout_str(&corr_md);
+    assert!(md_out.contains("| french | italian | spanish | Count | Regular | Cognates |"));
+    assert!(md_out.contains("| - | t | d | 3 | yes | fate, life, stone |"));
+    assert!(md_out.contains("| y | u | u | 2 | yes | moon, wall |"));
+
+    // 3. JSON export with `--min-freq 3` marks `y : u : u` irregular and `∅ : t : d` regular.
+    let corr_json = run_cli(
+        &[
+            "correspondences",
+            rules,
+            tsv,
+            "--min-freq",
+            "3",
+            "--no-identity",
+            "-f",
+            "json",
+        ],
+        None,
+    );
+    assert!(
+        corr_json.status.success(),
+        "stderr: {}",
+        stderr_str(&corr_json)
+    );
+    let json_out = stdout_str(&corr_json);
+    assert!(json_out.contains("\"command\": \"correspondences\""));
+    assert!(json_out.contains("\"min_frequency\": 3"));
+    assert!(json_out.contains("\"total_cognates\": 5"));
+    assert!(json_out.contains("\"french\": null, \"italian\": \"t\", \"spanish\": \"d\""));
+    assert!(json_out.contains("\"is_regular\": true"));
+    assert!(json_out.contains("\"is_regular\": false"));
+
+    // 4. Error cases: `--min-freq 0` and malformed TSV header.
+    let zero_freq = run_cli(&["correspondences", rules, tsv, "--min-freq", "0"], None);
+    assert_eq!(zero_freq.status.code(), Some(1));
+    assert!(stderr_str(&zero_freq).contains("minimum frequency"));
+
+    let bad_tsv = run_cli(
+        &["correspondences", rules, "-"],
+        Some("wrong\tfrench\titalian\nx\tvˈiə\tvˈita\n"),
+    );
+    assert_eq!(bad_tsv.status.code(), Some(1));
+    assert!(stderr_str(&bad_tsv).contains("invalid TSV table"));
+}
+
+#[test]
+fn verify_command_supports_root_intermediate_ignore_stress_and_check_exit_codes() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let greek_rules = manifest_dir.join("examples").join("pie_to_greek.phon");
+    let greek_tsv = manifest_dir
+        .join("tests")
+        .join("fixtures")
+        .join("greek_hypotheses.tsv");
+    let rules = greek_rules.to_str().expect("utf8 path");
+    let tsv = greek_tsv.to_str().expect("utf8 path");
+
+    // 1. All bundled Greek hypotheses pass with `--check` in text, markdown, and json.
+    let ok_text = run_cli(&["verify", rules, tsv, "--check"], None);
+    assert!(ok_text.status.success(), "stderr: {}", stderr_str(&ok_text));
+    let ok_out = stdout_str(&ok_text);
+    assert!(ok_out.contains("[OK] mother: *mˈaːteːr (from: pie, 3/3, distance: 0)"));
+    assert!(ok_out.contains("[OK] grassmann: *dʰegʰˈaːs (from: pie, 2/2, distance: 0)"));
+    assert!(
+        ok_out
+            .contains("Summary: 5/5 hypotheses matched, 13/13 reflexes matched, total distance: 0")
+    );
+
+    let ok_md = run_cli(&["verify", rules, tsv, "-f", "markdown", "--check"], None);
+    assert!(ok_md.status.success(), "stderr: {}", stderr_str(&ok_md));
+    let md_out = stdout_str(&ok_md);
+    assert!(md_out.contains("## region — *gʰˈoːraː (from: pie)"));
+    assert!(md_out.contains("| Hypotheses matched | 5/5 |"));
+
+    let ok_json = run_cli(&["verify", rules, tsv, "-f", "json", "--check"], None);
+    assert!(ok_json.status.success(), "stderr: {}", stderr_str(&ok_json));
+    let json_out = stdout_str(&ok_json);
+    assert!(json_out.contains("\"command\": \"verify\""));
+    assert!(json_out.contains("\"from_stage\": \"pie\""));
+    assert!(json_out.contains("\"matched_hypotheses\": 5"));
+    assert!(json_out.contains("\"matched_reflexes\": 13"));
+
+    // 2. Intermediate `--from-stage proto_greek` with stress-only discrepancy on `doric`.
+    let pgk_tsv =
+        "id\tproto\tattic\tionic\tdoric\nregion\tkʰˈoːraː\tkʰˈoːraː\tkʰˈoːreː\tkʰoːrˈaː\n";
+
+    // Without `--check`, mismatching report exits 0.
+    let mismatch_report = run_cli(
+        &["verify", rules, "-", "--from-stage", "proto_greek"],
+        Some(pgk_tsv),
+    );
+    assert!(mismatch_report.status.success());
+    assert!(stdout_str(&mismatch_report).contains("[MISMATCH] region: *kʰˈoːraː"));
+
+    // With `--check`, writes report and exits 1 with empty stderr.
+    let mismatch_check = run_cli(
+        &[
+            "verify",
+            rules,
+            "-",
+            "--from-stage",
+            "proto_greek",
+            "--check",
+        ],
+        Some(pgk_tsv),
+    );
+    assert_eq!(mismatch_check.status.code(), Some(1));
+    assert!(stderr_str(&mismatch_check).is_empty());
+    assert!(stdout_str(&mismatch_check).contains("Summary: 0/1 hypotheses matched"));
+
+    // With `--ignore-stress --check`, exits 0!
+    let lenient_check = run_cli(
+        &[
+            "verify",
+            rules,
+            "-",
+            "--from-stage",
+            "proto_greek",
+            "--ignore-stress",
+            "--check",
+        ],
+        Some(pgk_tsv),
+    );
+    assert!(
+        lenient_check.status.success(),
+        "stderr: {}",
+        stderr_str(&lenient_check)
+    );
+    assert!(stdout_str(&lenient_check).contains("[OK] region: *kʰˈoːraː"));
+
+    // 3. Flat rules file rejected with exit code 1 and `error: ...` on stderr.
+    let dir = TempDir::new("verify_flat");
+    let flat_path = dir.write_file("flat.phon", MVP_DSL);
+    let flat_err = run_cli(
+        &["verify", flat_path.to_str().expect("utf8 path"), "-"],
+        Some("id\tproto\ts1\nx\tvitam\tvida\n"),
+    );
+    assert_eq!(flat_err.status.code(), Some(1));
+    assert!(stderr_str(&flat_err).contains("`verify` requires a rules file with `stage` blocks"));
+}

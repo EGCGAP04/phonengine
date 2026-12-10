@@ -4,7 +4,7 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 
-use phonengine::{DslError, EngineError, InventoryError, TokenizeError};
+use phonengine::{ComparativeError, DslError, EngineError, InventoryError, TokenizeError};
 
 /// Errors returned during CLI execution (mapped to exit code `1`).
 #[derive(Debug)]
@@ -47,12 +47,31 @@ pub enum CliError {
     UnexpectedStage(String),
     /// `compare` was invoked on a flat rule program without `stage` blocks.
     CompareRequiresDialectTree,
+    /// `verify` was invoked on a flat rule program without `stage` blocks.
+    VerifyRequiresDialectTree,
     /// `--stages` listed the same stage identifier more than once.
     DuplicateStageSelection(String),
     /// A requested stage identifier does not exist in the dialect tree.
     UnknownStage(String),
-    /// Both `<RULES>` and word input tried to consume `stdin`.
+    /// Both `<RULES>` and word/table input tried to consume `stdin`.
     StdinConflict,
+    /// Validation or evaluation failed inside `phonengine::comparative`.
+    Comparative(ComparativeError),
+    /// Malformed header or row in a cognates or hypotheses TSV file.
+    InvalidTable {
+        /// File path or `"stdin"` where the invalid TSV table was read.
+        path: String,
+        /// 1-based line number of the offending row or header.
+        line: usize,
+        /// Description of the table format violation.
+        message: String,
+    },
+    /// Invalid positional argument passed to `align` (empty variety or mixed labeled/unlabeled).
+    InvalidAlignInput(String),
+    /// Fewer than 2 positional forms were passed to `align`.
+    InsufficientAlignForms,
+    /// Duplicate variety identifier in positional `align` arguments.
+    DuplicateVariety(String),
 }
 
 impl CliError {
@@ -93,13 +112,29 @@ impl fmt::Display for CliError {
             Self::CompareRequiresDialectTree => {
                 f.write_str("`compare` requires a rules file with `stage` blocks")
             }
+            Self::VerifyRequiresDialectTree => {
+                f.write_str("`verify` requires a rules file with `stage` blocks")
+            }
             Self::DuplicateStageSelection(stage) => {
                 write!(f, "stage {stage:?} was specified more than once in `--stages`")
             }
             Self::UnknownStage(stage) => write!(f, "unknown stage {stage:?} in dialect tree"),
             Self::StdinConflict => f.write_str(
-                "cannot read both rules (`-`) and words from stdin; pass words as arguments or `--words <PATH>`",
+                "cannot read both rules (`-`) and input data from stdin; pass a file path or positional arguments",
             ),
+            Self::Comparative(err) => write!(f, "comparative error: {err}"),
+            Self::InvalidTable {
+                path,
+                line,
+                message,
+            } => write!(f, "invalid TSV table in {path:?} at line {line}: {message}"),
+            Self::InvalidAlignInput(detail) => write!(f, "invalid `align` input: {detail}"),
+            Self::InsufficientAlignForms => {
+                f.write_str("`align` requires at least 2 positional forms")
+            }
+            Self::DuplicateVariety(variety) => {
+                write!(f, "variety {variety:?} was specified more than once in `align`")
+            }
         }
     }
 }
@@ -112,13 +147,19 @@ impl Error for CliError {
             Self::Tokenize { source, .. } => Some(source),
             Self::SpacedParse { source, .. } => Some(source),
             Self::Engine { source, .. } => Some(source),
+            Self::Comparative(err) => Some(err),
             Self::EmptyInventory
             | Self::MissingStage
             | Self::UnexpectedStage(_)
             | Self::CompareRequiresDialectTree
+            | Self::VerifyRequiresDialectTree
             | Self::DuplicateStageSelection(_)
             | Self::UnknownStage(_)
-            | Self::StdinConflict => None,
+            | Self::StdinConflict
+            | Self::InvalidTable { .. }
+            | Self::InvalidAlignInput(_)
+            | Self::InsufficientAlignForms
+            | Self::DuplicateVariety(_) => None,
         }
     }
 }
@@ -126,6 +167,12 @@ impl Error for CliError {
 impl From<DslError> for CliError {
     fn from(err: DslError) -> Self {
         Self::Dsl(err)
+    }
+}
+
+impl From<ComparativeError> for CliError {
+    fn from(err: ComparativeError) -> Self {
+        Self::Comparative(err)
     }
 }
 
@@ -175,14 +222,27 @@ mod tests {
         assert!(engine_err.to_string().contains("derivation failed"));
         assert!(engine_err.source().is_some());
 
+        let comp_err: CliError = ComparativeError::InvalidMinFrequency.into();
+        assert!(comp_err.to_string().contains("comparative error"));
+        assert!(comp_err.source().is_some());
+
         let plain_variants = [
             CliError::EmptyInventory,
             CliError::MissingStage,
             CliError::UnexpectedStage("attic".to_owned()),
             CliError::CompareRequiresDialectTree,
+            CliError::VerifyRequiresDialectTree,
             CliError::DuplicateStageSelection("ionic".to_owned()),
             CliError::UnknownStage("doric".to_owned()),
             CliError::StdinConflict,
+            CliError::InvalidTable {
+                path: "cog.tsv".to_owned(),
+                line: 2,
+                message: "wrong column count".to_owned(),
+            },
+            CliError::InvalidAlignInput("mixed forms".to_owned()),
+            CliError::InsufficientAlignForms,
+            CliError::DuplicateVariety("italian".to_owned()),
         ];
         for err in plain_variants {
             assert!(!err.to_string().is_empty());
