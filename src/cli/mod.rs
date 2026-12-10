@@ -1,10 +1,10 @@
-//! Command-line driver for PhonEngine (`run`, `trace`, `compare`).
+//! Command-line driver for PhonEngine (`run`, `trace`, `compare`, `align`, `correspondences`, `verify`).
 
 pub mod args;
 pub mod error;
 pub mod format;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -12,13 +12,18 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
-use phonengine::{DialectTree, Program, Word, derive, parse_program, tokenize_word};
+use phonengine::{
+    CognateSet, CorrespondenceConfig, DialectTree, DistanceWeights, Inventory, Program,
+    ProtoHypothesis, VerifyConfig, Word, align_cognates, derive, extract_correspondences,
+    parse_program, tokenize_word, verify_proto_batch,
+};
 
-use args::{Cli, Command, CommonArgs};
+use args::{Cli, Command, CommonArgs, ExportArgs};
 use error::CliError;
 use format::{
     CompareRow, FlatTraceRow, RunRow, StagedTraceRow, TraceOutput, build_stage_rows,
-    build_step_rows, format_compare, format_run, format_trace, format_word,
+    build_step_rows, format_align, format_compare, format_correspondences, format_run,
+    format_trace, format_verify, format_word,
 };
 
 enum ExecutionTarget<'a> {
@@ -34,53 +39,133 @@ pub fn run() -> ExitCode {
     let mut stdin_lock = stdin.lock();
     let mut stdout_lock = stdout.lock();
 
-    if let Err(err) = execute(cli, &mut stdin_lock, &mut stdout_lock) {
-        let mut stderr = io::stderr().lock();
-        let _ = writeln!(stderr, "error: {err}");
-        return ExitCode::FAILURE;
+    match execute(cli, &mut stdin_lock, &mut stdout_lock) {
+        Ok(code) => code,
+        Err(err) => {
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(stderr, "error: {err}");
+            ExitCode::FAILURE
+        }
     }
-
-    ExitCode::SUCCESS
 }
 
-/// Executes a parsed [`Cli`] command using explicit `stdin` and `stdout` streams.
+/// Executes a parsed [`Cli`] command using explicit `stdin` and `stdout` streams, returning the
+/// process exit code on non-error completion (e.g. `ExitCode::FAILURE` for `verify --check` when
+/// mismatches are found).
 ///
 /// # Errors
 ///
-/// Returns [`CliError`] on I/O, DSL parsing, empty inventory, word parsing, stage validation,
-/// or engine evaluation failures.
+/// Returns [`CliError`] on I/O, DSL parsing, empty inventory, word/table parsing, stage
+/// validation, comparative validation, or engine evaluation failures.
 pub fn execute<R: BufRead, W: Write>(
     cli: Cli,
     stdin: &mut R,
     stdout: &mut W,
-) -> Result<(), CliError> {
-    let common = match &cli.command {
+) -> Result<ExitCode, CliError> {
+    let (rules_path, output_path, stdin_conflict) = match &cli.command {
         Command::Run { common, .. }
         | Command::Trace { common, .. }
-        | Command::Compare { common, .. } => common,
+        | Command::Compare { common, .. } => (
+            common.rules.as_path(),
+            common.output.as_deref(),
+            is_stdin_path(&common.rules) && common.words.is_empty() && common.words_file.is_none(),
+        ),
+        Command::Align {
+            rules,
+            forms,
+            cognates,
+            export,
+        } => (
+            rules.as_path(),
+            export.output.as_deref(),
+            is_stdin_path(rules)
+                && forms.is_empty()
+                && cognates.as_deref().is_none_or(is_stdin_path),
+        ),
+        Command::Correspondences {
+            rules,
+            cognates,
+            export,
+            ..
+        } => (
+            rules.as_path(),
+            export.output.as_deref(),
+            is_stdin_path(rules) && is_stdin_path(cognates),
+        ),
+        Command::Verify {
+            rules,
+            hypotheses,
+            export,
+            ..
+        } => (
+            rules.as_path(),
+            export.output.as_deref(),
+            is_stdin_path(rules) && is_stdin_path(hypotheses),
+        ),
     };
 
-    if is_stdin_path(&common.rules) && common.words.is_empty() && common.words_file.is_none() {
+    if stdin_conflict {
         return Err(CliError::StdinConflict);
     }
 
-    let rules_src = read_rules(&common.rules, stdin)?;
+    let rules_src = read_rules(rules_path, stdin)?;
     let program = parse_program(&rules_src)?;
     if program.inventory.is_empty() {
         return Err(CliError::EmptyInventory);
     }
 
-    let rendered = match &cli.command {
-        Command::Run { stage, common } => run_command(&program, stage.as_deref(), common, stdin)?,
-        Command::Trace { stage, common } => {
-            trace_command(&program, stage.as_deref(), common, stdin)?
-        }
-        Command::Compare { stages, common } => {
-            compare_command(&program, stages.as_deref(), common, stdin)?
-        }
+    let (rendered, exit_code) = match &cli.command {
+        Command::Run { stage, common } => (
+            run_command(&program, stage.as_deref(), common, stdin)?,
+            ExitCode::SUCCESS,
+        ),
+        Command::Trace { stage, common } => (
+            trace_command(&program, stage.as_deref(), common, stdin)?,
+            ExitCode::SUCCESS,
+        ),
+        Command::Compare { stages, common } => (
+            compare_command(&program, stages.as_deref(), common, stdin)?,
+            ExitCode::SUCCESS,
+        ),
+        Command::Align {
+            forms,
+            cognates,
+            export,
+            ..
+        } => (
+            align_command(&program, forms, cognates.as_deref(), export, stdin)?,
+            ExitCode::SUCCESS,
+        ),
+        Command::Correspondences {
+            cognates,
+            min_freq,
+            no_identity,
+            export,
+            ..
+        } => (
+            correspondences_command(&program, cognates, *min_freq, *no_identity, export, stdin)?,
+            ExitCode::SUCCESS,
+        ),
+        Command::Verify {
+            hypotheses,
+            from_stage,
+            ignore_stress,
+            check,
+            export,
+            ..
+        } => verify_command(
+            &program,
+            hypotheses,
+            from_stage.as_deref(),
+            *ignore_stress,
+            *check,
+            export,
+            stdin,
+        )?,
     };
 
-    write_output(common.output.as_deref(), &rendered, stdout)
+    write_output(output_path, &rendered, stdout)?;
+    Ok(exit_code)
 }
 
 fn is_stdin_path(path: &Path) -> bool {
@@ -252,6 +337,314 @@ fn compare_command<R: BufRead>(
     Ok(format_compare(&selected_stages, &rows, common.format))
 }
 
+fn align_command<R: BufRead>(
+    program: &Program,
+    forms: &[String],
+    cognates_path: Option<&Path>,
+    export: &ExportArgs,
+    stdin: &mut R,
+) -> Result<String, CliError> {
+    let weights = DistanceWeights::default();
+    let sets = if !forms.is_empty() {
+        vec![parse_positional_align_forms(
+            forms,
+            &program.inventory,
+            export.spaced,
+        )?]
+    } else {
+        let (source_name, contents) = match cognates_path {
+            Some(path) if !is_stdin_path(path) => (
+                path.display().to_string(),
+                fs::read_to_string(path)
+                    .map_err(|err| CliError::io(path.display().to_string(), err))?,
+            ),
+            _ => ("stdin".to_owned(), read_stdin_string(stdin)?),
+        };
+        parse_cognates_tsv(&contents, &source_name, &program.inventory, export.spaced)?
+    };
+
+    let alignments: Vec<_> = sets
+        .iter()
+        .map(|set| align_cognates(set, &weights))
+        .collect();
+    Ok(format_align(&alignments, export.format))
+}
+
+fn correspondences_command<R: BufRead>(
+    program: &Program,
+    cognates_path: &Path,
+    min_freq: usize,
+    no_identity: bool,
+    export: &ExportArgs,
+    stdin: &mut R,
+) -> Result<String, CliError> {
+    let (source_name, contents) = read_table_source(cognates_path, stdin)?;
+    let sets = parse_cognates_tsv(&contents, &source_name, &program.inventory, export.spaced)?;
+    let weights = DistanceWeights::default();
+    let alignments: Vec<_> = sets
+        .iter()
+        .map(|set| align_cognates(set, &weights))
+        .collect();
+    let table = extract_correspondences(
+        &alignments,
+        &CorrespondenceConfig {
+            min_frequency: min_freq,
+            include_identity: !no_identity,
+        },
+    )?;
+    Ok(format_correspondences(&table, export.format))
+}
+
+fn verify_command<R: BufRead>(
+    program: &Program,
+    hypotheses_path: &Path,
+    from_stage: Option<&str>,
+    ignore_stress: bool,
+    check: bool,
+    export: &ExportArgs,
+    stdin: &mut R,
+) -> Result<(String, ExitCode), CliError> {
+    let Some(tree) = program.dialect_tree.as_ref() else {
+        return Err(CliError::VerifyRequiresDialectTree);
+    };
+    let resolved_from = from_stage.unwrap_or_else(|| tree.root_id());
+    if tree.node(resolved_from).is_none() {
+        return Err(CliError::UnknownStage(resolved_from.to_owned()));
+    }
+
+    let (source_name, contents) = read_table_source(hypotheses_path, stdin)?;
+    let hypotheses = parse_hypotheses_tsv(
+        &contents,
+        &source_name,
+        from_stage,
+        &program.inventory,
+        export.spaced,
+    )?;
+
+    let config = VerifyConfig {
+        ignore_stress,
+        ..VerifyConfig::default()
+    };
+    let batch = verify_proto_batch(tree, &program.inventory, &hypotheses, &config)?;
+    let rendered = format_verify(
+        resolved_from,
+        ignore_stress,
+        &batch,
+        export.spaced,
+        export.format,
+    );
+    let code = if check && !batch.all_matched() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    };
+    Ok((rendered, code))
+}
+
+fn read_stdin_string<R: BufRead>(stdin: &mut R) -> Result<String, CliError> {
+    let mut buf = String::new();
+    stdin
+        .read_to_string(&mut buf)
+        .map_err(|err| CliError::io("stdin", err))?;
+    Ok(buf)
+}
+
+fn read_table_source<R: BufRead>(path: &Path, stdin: &mut R) -> Result<(String, String), CliError> {
+    if is_stdin_path(path) {
+        return Ok(("stdin".to_owned(), read_stdin_string(stdin)?));
+    }
+    let label = path.display().to_string();
+    let contents = fs::read_to_string(path).map_err(|err| CliError::io(label.clone(), err))?;
+    Ok((label, contents))
+}
+
+fn parse_positional_align_forms(
+    forms: &[String],
+    inventory: &Inventory,
+    spaced: bool,
+) -> Result<CognateSet, CliError> {
+    if forms.len() < 2 {
+        return Err(CliError::InsufficientAlignForms);
+    }
+
+    let labeled = forms[0].contains('=');
+    let mut map = BTreeMap::new();
+
+    for (idx, item) in forms.iter().enumerate() {
+        if item.contains('=') != labeled {
+            return Err(CliError::InvalidAlignInput(
+                "cannot mix labeled (`VARIETY=WORD`) and unlabeled forms".to_owned(),
+            ));
+        }
+
+        let (variety, raw_word) = if labeled {
+            let Some((left, right)) = item.split_once('=') else {
+                return Err(CliError::InvalidAlignInput(format!(
+                    "expected `VARIETY=WORD`, found {item:?}"
+                )));
+            };
+            let var = left.trim();
+            if var.is_empty() {
+                return Err(CliError::InvalidAlignInput(format!(
+                    "empty variety name before `=` in {item:?}"
+                )));
+            }
+            (var.to_owned(), right.trim())
+        } else {
+            (format!("w{}", idx + 1), item.trim())
+        };
+
+        let word = parse_word(raw_word, inventory, spaced)?;
+        if map.insert(variety.clone(), word).is_some() {
+            return Err(CliError::DuplicateVariety(variety));
+        }
+    }
+
+    Ok(CognateSet::new("alignment", map)?)
+}
+
+struct TsvTable<'a> {
+    header_line: usize,
+    headers: Vec<&'a str>,
+    rows: Vec<(usize, Vec<&'a str>)>,
+}
+
+fn parse_tsv_rows<'a>(input: &'a str, path: &str) -> Result<TsvTable<'a>, CliError> {
+    let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    let mut header: Option<(usize, Vec<&'a str>)> = None;
+    let mut rows = Vec::new();
+
+    for (idx, raw_line) in input.lines().enumerate() {
+        let line_num = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') {
+            continue;
+        }
+        let cells: Vec<&'a str> = raw_line.split('\t').map(str::trim).collect();
+        if let Some((_, ref headers)) = header {
+            if cells.len() != headers.len() {
+                return Err(CliError::InvalidTable {
+                    path: path.to_owned(),
+                    line: line_num,
+                    message: format!(
+                        "expected {} columns to match header, found {}",
+                        headers.len(),
+                        cells.len()
+                    ),
+                });
+            }
+            rows.push((line_num, cells));
+        } else {
+            let mut seen = BTreeSet::new();
+            for &col in &cells {
+                if col.is_empty() {
+                    return Err(CliError::InvalidTable {
+                        path: path.to_owned(),
+                        line: line_num,
+                        message: "header contains an empty column name".to_owned(),
+                    });
+                }
+                if !seen.insert(col) {
+                    return Err(CliError::InvalidTable {
+                        path: path.to_owned(),
+                        line: line_num,
+                        message: format!("duplicate column name {col:?} in header"),
+                    });
+                }
+            }
+            header = Some((line_num, cells));
+        }
+    }
+
+    let Some((header_line, headers)) = header else {
+        return Err(CliError::InvalidTable {
+            path: path.to_owned(),
+            line: 1,
+            message: "missing TSV header row".to_owned(),
+        });
+    };
+
+    Ok(TsvTable {
+        header_line,
+        headers,
+        rows,
+    })
+}
+
+fn parse_cognates_tsv(
+    input: &str,
+    path: &str,
+    inventory: &Inventory,
+    spaced: bool,
+) -> Result<Vec<CognateSet>, CliError> {
+    let table = parse_tsv_rows(input, path)?;
+    if table.headers.first().copied() != Some("id") || table.headers.len() < 3 {
+        return Err(CliError::InvalidTable {
+            path: path.to_owned(),
+            line: table.header_line,
+            message: "cognates header must start with `id` followed by at least 2 varieties"
+                .to_owned(),
+        });
+    }
+
+    let varieties = &table.headers[1..];
+    let mut sets = Vec::with_capacity(table.rows.len());
+    for (_, cells) in table.rows {
+        let id = cells[0];
+        let mut forms = BTreeMap::new();
+        for (&variety, &raw_word) in varieties.iter().zip(cells[1..].iter()) {
+            let word = parse_word(raw_word, inventory, spaced)?;
+            forms.insert(variety.to_owned(), word);
+        }
+        sets.push(CognateSet::new(id, forms)?);
+    }
+    Ok(sets)
+}
+
+fn parse_hypotheses_tsv(
+    input: &str,
+    path: &str,
+    from_stage: Option<&str>,
+    inventory: &Inventory,
+    spaced: bool,
+) -> Result<Vec<ProtoHypothesis>, CliError> {
+    let table = parse_tsv_rows(input, path)?;
+    if table.headers.first().copied() != Some("id")
+        || table.headers.get(1).copied() != Some("proto")
+        || table.headers.len() < 3
+    {
+        return Err(CliError::InvalidTable {
+            path: path.to_owned(),
+            line: table.header_line,
+            message:
+                "hypotheses header must start with `id` and `proto` followed by at least 1 stage"
+                    .to_owned(),
+        });
+    }
+
+    let stages = &table.headers[2..];
+    let mut hypotheses = Vec::with_capacity(table.rows.len());
+    for (_, cells) in table.rows {
+        let id = cells[0];
+        let proto = parse_word(cells[1], inventory, spaced)?;
+        let mut attested = BTreeMap::new();
+        for (&stage_id, &raw_word) in stages.iter().zip(cells[2..].iter()) {
+            if raw_word.is_empty() || raw_word == "-" {
+                continue;
+            }
+            let word = parse_word(raw_word, inventory, spaced)?;
+            attested.insert(stage_id.to_owned(), word);
+        }
+        hypotheses.push(ProtoHypothesis::new(
+            id,
+            proto,
+            from_stage.map(str::to_owned),
+            attested,
+        )?);
+    }
+    Ok(hypotheses)
+}
+
 fn resolve_compare_stages(
     tree: &DialectTree,
     requested: Option<&[String]>,
@@ -315,6 +708,20 @@ fn parse_word_lines(input: &str) -> Vec<String> {
         .collect()
 }
 
+fn parse_word(raw: &str, inventory: &Inventory, spaced: bool) -> Result<Word, CliError> {
+    if spaced {
+        Word::from_spaced(raw, inventory).map_err(|source| CliError::SpacedParse {
+            word: raw.to_owned(),
+            source,
+        })
+    } else {
+        tokenize_word(raw, inventory).map_err(|source| CliError::Tokenize {
+            word: raw.to_owned(),
+            source,
+        })
+    }
+}
+
 fn parse_words(
     raw_words: &[String],
     program: &Program,
@@ -322,18 +729,7 @@ fn parse_words(
 ) -> Result<Vec<Word>, CliError> {
     let mut parsed = Vec::with_capacity(raw_words.len());
     for raw in raw_words {
-        let word = if spaced {
-            Word::from_spaced(raw, &program.inventory).map_err(|source| CliError::SpacedParse {
-                word: raw.clone(),
-                source,
-            })?
-        } else {
-            tokenize_word(raw, &program.inventory).map_err(|source| CliError::Tokenize {
-                word: raw.clone(),
-                source,
-            })?
-        };
-        parsed.push(word);
+        parsed.push(parse_word(raw, &program.inventory, spaced)?);
     }
     Ok(parsed)
 }
@@ -427,7 +823,10 @@ stage ionic "Ionic Greek" from proto_greek {
         let mut stdin = Cursor::new(FLAT_DSL.as_bytes());
         let mut stdout = Vec::new();
         let cli = Cli::try_parse_from(["phonengine", "run", "-", "vitam"]).expect("valid args");
-        execute(cli, &mut stdin, &mut stdout).expect("stdin rules with positional words");
+        assert_eq!(
+            execute(cli, &mut stdin, &mut stdout).expect("stdin rules with positional words"),
+            ExitCode::SUCCESS
+        );
         assert_eq!(String::from_utf8(stdout).expect("utf8"), "vitam -> vida\n");
 
         let rules_path = write_temp_file("stdin_words.phon", FLAT_DSL);
@@ -436,7 +835,10 @@ stage ionic "Ionic Greek" from proto_greek {
         let cli_compact =
             Cli::try_parse_from(["phonengine", "run", rules_path.to_str().expect("utf8 path")])
                 .expect("valid args");
-        execute(cli_compact, &mut stdin_words, &mut stdout).expect("words from stdin");
+        assert_eq!(
+            execute(cli_compact, &mut stdin_words, &mut stdout).expect("words from stdin"),
+            ExitCode::SUCCESS
+        );
         assert_eq!(String::from_utf8(stdout).expect("utf8"), "vitam -> vida\n");
 
         let mut empty_stdin = Cursor::new(b"");
@@ -564,9 +966,135 @@ stage ionic "Ionic Greek" from proto_greek {
             tree_path.to_str().expect("utf8 path"),
         ])
         .expect("valid args");
-        execute(valid_empty_words, &mut Cursor::new(b""), &mut stdout).expect("empty words ok");
+        assert_eq!(
+            execute(valid_empty_words, &mut Cursor::new(b""), &mut stdout).expect("empty words ok"),
+            ExitCode::SUCCESS
+        );
         assert!(stdout.is_empty());
 
+        let _ = fs::remove_file(tree_path);
+    }
+
+    #[test]
+    fn execute_supports_align_correspondences_verify_and_check_exit_codes() {
+        let tree_path = write_temp_file("comparative_tree.phon", TREE_DSL);
+        let tree_arg = tree_path.to_str().expect("utf8 path");
+
+        // Positional unlabeled align + error validations.
+        let mut stdout = Vec::new();
+        let align_unlabeled =
+            Cli::try_parse_from(["phonengine", "align", tree_arg, "tʰaːs", "tʰeːs"])
+                .expect("valid args");
+        assert_eq!(
+            execute(align_unlabeled, &mut Cursor::new(b""), &mut stdout).expect("align ok"),
+            ExitCode::SUCCESS
+        );
+        let align_out = String::from_utf8(stdout).expect("utf8");
+        assert!(align_out.contains("w1") && align_out.contains("w2"));
+
+        let align_one =
+            Cli::try_parse_from(["phonengine", "align", tree_arg, "tʰaːs"]).expect("valid args");
+        assert!(matches!(
+            execute(align_one, &mut Cursor::new(b""), &mut Vec::new()),
+            Err(CliError::InsufficientAlignForms)
+        ));
+
+        let align_mixed =
+            Cli::try_parse_from(["phonengine", "align", tree_arg, "attic=tʰeːs", "tʰaːs"])
+                .expect("valid args");
+        assert!(matches!(
+            execute(align_mixed, &mut Cursor::new(b""), &mut Vec::new()),
+            Err(CliError::InvalidAlignInput(_))
+        ));
+
+        let align_dup = Cli::try_parse_from([
+            "phonengine",
+            "align",
+            tree_arg,
+            "attic=tʰeːs",
+            "attic=tʰaːs",
+        ])
+        .expect("valid args");
+        assert!(matches!(
+            execute(align_dup, &mut Cursor::new(b""), &mut Vec::new()),
+            Err(CliError::DuplicateVariety(ref v)) if v == "attic"
+        ));
+
+        // Correspondences from stdin TSV (with BOM and comments).
+        let cog_tsv =
+            "\u{FEFF}# Greek cognates\nid\tattic\tionic\none\ttʰeːs\ttʰeːs\ntwo\traːs\treːs\n";
+        let mut stdout = Vec::new();
+        let corr_cli = Cli::try_parse_from([
+            "phonengine",
+            "correspondences",
+            tree_arg,
+            "-",
+            "--min-freq",
+            "1",
+            "--no-identity",
+            "-f",
+            "json",
+        ])
+        .expect("valid args");
+        assert_eq!(
+            execute(corr_cli, &mut Cursor::new(cog_tsv.as_bytes()), &mut stdout)
+                .expect("correspondences ok"),
+            ExitCode::SUCCESS
+        );
+        let corr_json = String::from_utf8(stdout).expect("utf8");
+        assert!(corr_json.contains("\"attic\": \"aː\", \"ionic\": \"eː\""));
+
+        // Verify: mismatch returns SUCCESS without `--check`, FAILURE with `--check`.
+        let hyp_tsv = "id\tproto\tattic\tionic\nok\traːs\traːs\treːs\nbad\ttʰaːs\ttʰaːs\t-\n";
+        let mut stdout = Vec::new();
+        let verify_default =
+            Cli::try_parse_from(["phonengine", "verify", tree_arg, "-"]).expect("valid args");
+        assert_eq!(
+            execute(
+                verify_default,
+                &mut Cursor::new(hyp_tsv.as_bytes()),
+                &mut stdout
+            )
+            .expect("verify report ok"),
+            ExitCode::SUCCESS
+        );
+        let verify_out = String::from_utf8(stdout).expect("utf8");
+        assert!(verify_out.contains("[OK] ok: *raːs"));
+        assert!(verify_out.contains("[MISMATCH] bad: *tʰaːs"));
+
+        let mut stdout = Vec::new();
+        let verify_check = Cli::try_parse_from(["phonengine", "verify", tree_arg, "-", "--check"])
+            .expect("valid args");
+        assert_eq!(
+            execute(
+                verify_check,
+                &mut Cursor::new(hyp_tsv.as_bytes()),
+                &mut stdout
+            )
+            .expect("verify check returns exit code"),
+            ExitCode::FAILURE
+        );
+        assert!(
+            String::from_utf8(stdout)
+                .expect("utf8")
+                .contains("Summary: 1/2")
+        );
+
+        // Verify on flat program returns VerifyRequiresDialectTree.
+        let flat_path = write_temp_file("verify_flat.phon", FLAT_DSL);
+        let verify_flat = Cli::try_parse_from([
+            "phonengine",
+            "verify",
+            flat_path.to_str().expect("utf8 path"),
+            "-",
+        ])
+        .expect("valid args");
+        assert!(matches!(
+            execute(verify_flat, &mut Cursor::new(b""), &mut Vec::new()),
+            Err(CliError::VerifyRequiresDialectTree)
+        ));
+
+        let _ = fs::remove_file(flat_path);
         let _ = fs::remove_file(tree_path);
     }
 }

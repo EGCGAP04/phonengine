@@ -35,6 +35,13 @@ cargo run -- trace examples/latin_to_romance.phon --stage french --spaced -f mar
 # Compare outcomes across leaf dialects or explicit stages
 cargo run -- compare examples/latin_to_romance.phon pˈetram skˈolam sˈeptem
 cargo run -- compare examples/pie_to_greek.phon --stages attic,ionic,doric sˈaːma gˈenesos bʰˈeronti
+
+# Align cognate forms and extract regular sound correspondences
+cargo run -- align examples/latin_to_romance.phon italian=vˈita spanish=vˈida french=vˈiə
+cargo run -- correspondences examples/latin_to_romance.phon tests/fixtures/romance_cognates.tsv --no-identity
+
+# Verify proto-form hypotheses against a dialect tree
+cargo run -- verify examples/pie_to_greek.phon tests/fixtures/greek_hypotheses.tsv --check
 ```
 
 ## Project structure
@@ -109,7 +116,9 @@ cargo run -- compare examples/pie_to_greek.phon --stages attic,ionic,doric sˈa�
     ├── dsl_mvp.rs
     ├── examples.rs
     ├── fixtures/
-    │   └── golden_mvp.tsv
+    │   ├── golden_mvp.tsv
+    │   ├── greek_hypotheses.tsv
+    │   └── romance_cognates.tsv
     └── golden_mvp.rs
 ```
 
@@ -121,7 +130,7 @@ cargo run -- compare examples/pie_to_greek.phon --stages attic,ionic,doric sˈa�
 - [x] **M3**: Dialect trees, chronological stages, directional modes, and non-local contexts.
 - [x] **M4**: CLI (`src/cli/`) with `clap` and Markdown/JSON export.
 - [x] **M5**: Phonological expressiveness (stress-aware rules, alpha feature variables, multi-context/optional environments, and historical grammar examples).
-- [ ] **M6**: Comparative reconstruction (feature-based cognate alignment, sound correspondence tables, and proto-form verification).
+- [x] **M6**: Comparative reconstruction (feature-based cognate alignment, sound correspondence tables, and proto-form verification).
 
 ## License
 

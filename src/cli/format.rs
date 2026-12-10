@@ -1,8 +1,12 @@
 //! Pure deterministic formatters for `text`, `markdown`, and hand-written RFC 8259 `json`.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use phonengine::{DerivationStep, StageTrace, Word};
+use phonengine::{
+    BatchVerification, CorrespondenceEntry, CorrespondenceTable, DerivationStep, MultiAlignment,
+    PairwiseAlignment, Segment, StageTrace, Word,
+};
 
 use super::args::OutputFormat;
 
@@ -157,6 +161,602 @@ pub fn format_compare(stages: &[String], rows: &[CompareRow], format: OutputForm
         OutputFormat::Markdown => format_compare_markdown(stages, rows),
         OutputFormat::Json => format_compare_json(stages, rows),
     }
+}
+
+/// Formats `align` results in the requested [`OutputFormat`].
+#[must_use]
+pub fn format_align(alignments: &[MultiAlignment], format: OutputFormat) -> String {
+    match format {
+        OutputFormat::Text => format_align_text(alignments),
+        OutputFormat::Markdown => format_align_markdown(alignments),
+        OutputFormat::Json => format_align_json(alignments),
+    }
+}
+
+/// Formats a [`CorrespondenceTable`] in the requested [`OutputFormat`].
+#[must_use]
+pub fn format_correspondences(table: &CorrespondenceTable, format: OutputFormat) -> String {
+    match format {
+        OutputFormat::Text => format_correspondences_text(table),
+        OutputFormat::Markdown => format_correspondences_markdown(table),
+        OutputFormat::Json => format_correspondences_json(table),
+    }
+}
+
+/// Formats a [`BatchVerification`] report in the requested [`OutputFormat`].
+#[must_use]
+pub fn format_verify(
+    from_stage: &str,
+    ignore_stress: bool,
+    batch: &BatchVerification,
+    spaced: bool,
+    format: OutputFormat,
+) -> String {
+    match format {
+        OutputFormat::Text => format_verify_text(batch, spaced),
+        OutputFormat::Markdown => format_verify_markdown(batch, spaced),
+        OutputFormat::Json => format_verify_json(from_stage, ignore_stress, batch, spaced),
+    }
+}
+
+fn format_segment_opt(segment: Option<&Segment>) -> Option<String> {
+    segment.map(|seg| {
+        let mut cell = String::new();
+        if let Some(marker) = seg.stress.ipa_marker() {
+            cell.push(marker);
+        }
+        cell.push_str(&seg.symbol);
+        cell
+    })
+}
+
+fn format_segment_cell(segment: Option<&Segment>) -> String {
+    format_segment_opt(segment).unwrap_or_else(|| "-".to_owned())
+}
+
+fn format_align_text(alignments: &[MultiAlignment]) -> String {
+    let mut out = String::new();
+    for (idx, alignment) in alignments.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let _ = writeln!(
+            out,
+            "{} (cost: {})",
+            alignment.cognate_id(),
+            alignment.cost()
+        );
+        let col_count = alignment.len();
+        let mut rows: Vec<Vec<String>> = Vec::with_capacity(alignment.varieties().len());
+        for (row_idx, variety) in alignment.varieties().iter().enumerate() {
+            let mut cells = Vec::with_capacity(1 + col_count);
+            cells.push(variety.clone());
+            for col in alignment.columns() {
+                cells.push(format_segment_cell(col[row_idx].as_ref()));
+            }
+            rows.push(cells);
+        }
+
+        let mut widths = vec![0_usize; 1 + col_count];
+        for row in &rows {
+            for (c_idx, cell) in row.iter().enumerate() {
+                widths[c_idx] = widths[c_idx].max(cell.chars().count());
+            }
+        }
+        for row in &rows {
+            let refs: Vec<&str> = row.iter().map(String::as_str).collect();
+            append_aligned_row(&mut out, &refs, &widths);
+        }
+    }
+    out
+}
+
+fn format_align_markdown(alignments: &[MultiAlignment]) -> String {
+    let mut out = String::new();
+    for (idx, alignment) in alignments.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let _ = writeln!(
+            out,
+            "## {} (cost: {})\n",
+            alignment.cognate_id(),
+            alignment.cost()
+        );
+        out.push_str("| Variety");
+        for col_num in 1..=alignment.len() {
+            let _ = write!(out, " | {col_num}");
+        }
+        out.push_str(" |\n| ---");
+        for _ in 0..alignment.len() {
+            out.push_str(" | ---");
+        }
+        out.push_str(" |\n");
+
+        for (row_idx, variety) in alignment.varieties().iter().enumerate() {
+            out.push_str("| ");
+            out.push_str(&escape_markdown_cell(variety));
+            for col in alignment.columns() {
+                out.push_str(" | ");
+                out.push_str(&escape_markdown_cell(&format_segment_cell(
+                    col[row_idx].as_ref(),
+                )));
+            }
+            out.push_str(" |\n");
+        }
+    }
+    out
+}
+
+fn format_align_json(alignments: &[MultiAlignment]) -> String {
+    let mut out = String::from("{\n");
+    push_indent(&mut out, 1);
+    out.push_str("\"command\": \"align\",\n");
+    push_indent(&mut out, 1);
+    if alignments.is_empty() {
+        out.push_str("\"results\": []\n}\n");
+        return out;
+    }
+    out.push_str("\"results\": [\n");
+    for (idx, alignment) in alignments.iter().enumerate() {
+        push_indent(&mut out, 2);
+        out.push_str("{\n");
+        push_indent(&mut out, 3);
+        out.push_str("\"id\": ");
+        push_json_str(&mut out, alignment.cognate_id());
+        out.push_str(",\n");
+        push_indent(&mut out, 3);
+        out.push_str("\"varieties\": ");
+        push_json_inline_str_array(&mut out, alignment.varieties());
+        out.push_str(",\n");
+        push_indent(&mut out, 3);
+        let _ = writeln!(out, "\"cost\": {},", alignment.cost());
+        push_indent(&mut out, 3);
+        if alignment.columns().is_empty() {
+            out.push_str("\"columns\": []\n");
+        } else {
+            out.push_str("\"columns\": [\n");
+            for (c_idx, col) in alignment.columns().iter().enumerate() {
+                push_indent(&mut out, 4);
+                out.push_str("{ ");
+                for (r_idx, variety) in alignment.varieties().iter().enumerate() {
+                    if r_idx > 0 {
+                        out.push_str(", ");
+                    }
+                    push_json_str(&mut out, variety);
+                    out.push_str(": ");
+                    let rendered = format_segment_opt(col[r_idx].as_ref());
+                    push_json_opt_str(&mut out, rendered.as_deref());
+                }
+                out.push_str(" }");
+                if c_idx + 1 < alignment.columns().len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            push_indent(&mut out, 3);
+            out.push_str("]\n");
+        }
+        push_indent(&mut out, 2);
+        out.push('}');
+        if idx + 1 < alignments.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    push_indent(&mut out, 1);
+    out.push_str("]\n}\n");
+    out
+}
+
+fn entry_cognate_ids(entry: &CorrespondenceEntry) -> String {
+    let unique: BTreeSet<&str> = entry
+        .occurrences
+        .iter()
+        .map(|occ| occ.cognate_id.as_str())
+        .collect();
+    let list: Vec<&str> = unique.into_iter().collect();
+    list.join(", ")
+}
+
+fn format_correspondences_text(table: &CorrespondenceTable) -> String {
+    let mut headers: Vec<&str> = table.varieties().iter().map(String::as_str).collect();
+    headers.push("Count");
+    headers.push("Regular");
+    headers.push("Cognates");
+
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(table.entries().len());
+    for entry in table.entries() {
+        let mut cells = Vec::with_capacity(headers.len());
+        for reflex in &entry.reflexes {
+            cells.push(reflex.clone().unwrap_or_else(|| "-".to_owned()));
+        }
+        cells.push(entry.count.to_string());
+        cells.push(if entry.is_regular { "yes" } else { "no" }.to_owned());
+        cells.push(entry_cognate_ids(entry));
+        rows.push(cells);
+    }
+
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count().max(3)).collect();
+    for row in &rows {
+        for (idx, cell) in row.iter().enumerate() {
+            widths[idx] = widths[idx].max(cell.chars().count());
+        }
+    }
+
+    let mut out = String::new();
+    append_aligned_row(&mut out, &headers, &widths);
+    let seps: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
+    let sep_refs: Vec<&str> = seps.iter().map(String::as_str).collect();
+    append_aligned_row(&mut out, &sep_refs, &widths);
+    for row in &rows {
+        let refs: Vec<&str> = row.iter().map(String::as_str).collect();
+        append_aligned_row(&mut out, &refs, &widths);
+    }
+    out
+}
+
+fn format_correspondences_markdown(table: &CorrespondenceTable) -> String {
+    let mut out = String::new();
+    out.push('|');
+    for variety in table.varieties() {
+        out.push(' ');
+        out.push_str(&escape_markdown_cell(variety));
+        out.push_str(" |");
+    }
+    out.push_str(" Count | Regular | Cognates |\n|");
+    for _ in 0..(table.varieties().len() + 3) {
+        out.push_str(" --- |");
+    }
+    out.push('\n');
+
+    for entry in table.entries() {
+        out.push('|');
+        for reflex in &entry.reflexes {
+            out.push(' ');
+            out.push_str(&escape_markdown_cell(reflex.as_deref().unwrap_or("-")));
+            out.push_str(" |");
+        }
+        let regular = if entry.is_regular { "yes" } else { "no" };
+        let cognates = escape_markdown_cell(&entry_cognate_ids(entry));
+        let _ = writeln!(out, " {} | {regular} | {cognates} |", entry.count);
+    }
+    out
+}
+
+fn format_correspondences_json(table: &CorrespondenceTable) -> String {
+    let mut out = String::from("{\n");
+    push_indent(&mut out, 1);
+    out.push_str("\"command\": \"correspondences\",\n");
+    push_indent(&mut out, 1);
+    out.push_str("\"varieties\": ");
+    push_json_inline_str_array(&mut out, table.varieties());
+    out.push_str(",\n");
+    push_indent(&mut out, 1);
+    let _ = writeln!(out, "\"min_frequency\": {},", table.min_frequency());
+    push_indent(&mut out, 1);
+    let _ = writeln!(out, "\"total_cognates\": {},", table.total_cognates());
+    push_indent(&mut out, 1);
+    let _ = writeln!(out, "\"total_columns\": {},", table.total_columns());
+    push_indent(&mut out, 1);
+    if table.entries().is_empty() {
+        out.push_str("\"entries\": []\n}\n");
+        return out;
+    }
+    out.push_str("\"entries\": [\n");
+    for (e_idx, entry) in table.entries().iter().enumerate() {
+        push_indent(&mut out, 2);
+        out.push_str("{\n");
+        push_indent(&mut out, 3);
+        out.push_str("\"reflexes\": { ");
+        for (r_idx, variety) in table.varieties().iter().enumerate() {
+            if r_idx > 0 {
+                out.push_str(", ");
+            }
+            push_json_str(&mut out, variety);
+            out.push_str(": ");
+            push_json_opt_str(&mut out, entry.reflexes[r_idx].as_deref());
+        }
+        out.push_str(" },\n");
+        push_indent(&mut out, 3);
+        let _ = writeln!(out, "\"count\": {},", entry.count);
+        push_indent(&mut out, 3);
+        let _ = writeln!(out, "\"is_identity\": {},", entry.is_identity);
+        push_indent(&mut out, 3);
+        let _ = writeln!(out, "\"is_regular\": {},", entry.is_regular);
+        push_indent(&mut out, 3);
+        if entry.occurrences.is_empty() {
+            out.push_str("\"occurrences\": []\n");
+        } else {
+            out.push_str("\"occurrences\": [\n");
+            for (o_idx, occ) in entry.occurrences.iter().enumerate() {
+                push_indent(&mut out, 4);
+                out.push_str("{\n");
+                push_indent(&mut out, 5);
+                out.push_str("\"cognate_id\": ");
+                push_json_str(&mut out, &occ.cognate_id);
+                out.push_str(",\n");
+                push_indent(&mut out, 5);
+                let _ = writeln!(out, "\"column\": {},", occ.column_index);
+                push_indent(&mut out, 5);
+                out.push_str("\"position\": ");
+                push_json_str(&mut out, &occ.position.to_string());
+                out.push_str(",\n");
+                push_indent(&mut out, 5);
+                out.push_str("\"contexts\": {\n");
+                for (c_idx, variety) in table.varieties().iter().enumerate() {
+                    push_indent(&mut out, 6);
+                    push_json_str(&mut out, variety);
+                    out.push_str(": { \"left\": ");
+                    push_json_opt_str(&mut out, occ.contexts[c_idx].left.as_deref());
+                    out.push_str(", \"right\": ");
+                    push_json_opt_str(&mut out, occ.contexts[c_idx].right.as_deref());
+                    out.push_str(" }");
+                    if c_idx + 1 < table.varieties().len() {
+                        out.push(',');
+                    }
+                    out.push('\n');
+                }
+                push_indent(&mut out, 5);
+                out.push_str("}\n");
+                push_indent(&mut out, 4);
+                out.push('}');
+                if o_idx + 1 < entry.occurrences.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            push_indent(&mut out, 3);
+            out.push_str("]\n");
+        }
+        push_indent(&mut out, 2);
+        out.push('}');
+        if e_idx + 1 < table.entries().len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    push_indent(&mut out, 1);
+    out.push_str("]\n}\n");
+    out
+}
+
+fn append_pairwise_alignment_text(out: &mut String, alignment: &PairwiseAlignment) {
+    let mut pred_row = Vec::with_capacity(1 + alignment.len());
+    let mut att_row = Vec::with_capacity(1 + alignment.len());
+    pred_row.push("predicted".to_owned());
+    att_row.push("attested".to_owned());
+    for pair in alignment.columns() {
+        pred_row.push(format_segment_cell(pair.left.as_ref()));
+        att_row.push(format_segment_cell(pair.right.as_ref()));
+    }
+    let widths: Vec<usize> = pred_row
+        .iter()
+        .zip(att_row.iter())
+        .map(|(a, b)| a.chars().count().max(b.chars().count()))
+        .collect();
+
+    out.push_str("    ");
+    let pred_refs: Vec<&str> = pred_row.iter().map(String::as_str).collect();
+    append_aligned_row(out, &pred_refs, &widths);
+    out.push_str("    ");
+    let att_refs: Vec<&str> = att_row.iter().map(String::as_str).collect();
+    append_aligned_row(out, &att_refs, &widths);
+}
+
+fn format_verify_text(batch: &BatchVerification, spaced: bool) -> String {
+    let mut out = String::new();
+    for (idx, res) in batch.results.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let status = if res.all_matched() { "OK" } else { "MISMATCH" };
+        let _ = writeln!(
+            out,
+            "[{status}] {}: *{} (from: {}, {}/{}, distance: {})",
+            res.id,
+            format_word(&res.proto, spaced),
+            res.from_stage,
+            res.matched_count,
+            res.total_count,
+            res.total_distance
+        );
+        for (stage_id, cmp) in &res.comparisons {
+            let pred = format_word(&cmp.predicted, spaced);
+            let att = format_word(&cmp.attested, spaced);
+            if cmp.exact_match {
+                let _ = writeln!(out, "  {stage_id}: {pred} == {att} [ok]");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  {stage_id}: predicted {pred} != attested {att} (distance: {})",
+                    cmp.distance
+                );
+                append_pairwise_alignment_text(&mut out, &cmp.alignment);
+            }
+        }
+    }
+    if !batch.results.is_empty() {
+        out.push('\n');
+    }
+    let _ = writeln!(
+        out,
+        "Summary: {}/{} hypotheses matched, {}/{} reflexes matched, total distance: {}",
+        batch.matched_hypotheses,
+        batch.total_hypotheses,
+        batch.matched_reflexes,
+        batch.total_reflexes,
+        batch.total_distance
+    );
+    out
+}
+
+fn format_verify_markdown(batch: &BatchVerification, spaced: bool) -> String {
+    let mut out = String::new();
+    for res in &batch.results {
+        let _ = writeln!(
+            out,
+            "## {} — *{} (from: {})\n",
+            res.id,
+            format_word(&res.proto, spaced),
+            res.from_stage
+        );
+        out.push_str(
+            "| Stage | Predicted | Attested | Match | Distance |\n| --- | --- | --- | --- | --- |\n",
+        );
+        for (stage_id, cmp) in &res.comparisons {
+            let pred = escape_markdown_cell(&format_word(&cmp.predicted, spaced));
+            let att = escape_markdown_cell(&format_word(&cmp.attested, spaced));
+            let matched = if cmp.exact_match { "yes" } else { "no" };
+            let _ = writeln!(
+                out,
+                "| {} | {pred} | {att} | {matched} | {} |",
+                escape_markdown_cell(stage_id),
+                cmp.distance
+            );
+        }
+        out.push('\n');
+    }
+    out.push_str("## Summary\n\n| Metric | Value |\n| --- | --- |\n");
+    let _ = writeln!(
+        out,
+        "| Hypotheses matched | {}/{} |",
+        batch.matched_hypotheses, batch.total_hypotheses
+    );
+    let _ = writeln!(
+        out,
+        "| Reflexes matched | {}/{} |",
+        batch.matched_reflexes, batch.total_reflexes
+    );
+    let _ = writeln!(out, "| Total distance | {} |", batch.total_distance);
+    out
+}
+
+fn format_verify_json(
+    from_stage: &str,
+    ignore_stress: bool,
+    batch: &BatchVerification,
+    spaced: bool,
+) -> String {
+    let mut out = String::from("{\n");
+    push_indent(&mut out, 1);
+    out.push_str("\"command\": \"verify\",\n");
+    push_indent(&mut out, 1);
+    out.push_str("\"from_stage\": ");
+    push_json_str(&mut out, from_stage);
+    out.push_str(",\n");
+    push_indent(&mut out, 1);
+    let _ = writeln!(out, "\"ignore_stress\": {ignore_stress},");
+    push_indent(&mut out, 1);
+    out.push_str("\"summary\": {\n");
+    push_indent(&mut out, 2);
+    let _ = writeln!(out, "\"total_hypotheses\": {},", batch.total_hypotheses);
+    push_indent(&mut out, 2);
+    let _ = writeln!(out, "\"matched_hypotheses\": {},", batch.matched_hypotheses);
+    push_indent(&mut out, 2);
+    let _ = writeln!(out, "\"total_reflexes\": {},", batch.total_reflexes);
+    push_indent(&mut out, 2);
+    let _ = writeln!(out, "\"matched_reflexes\": {},", batch.matched_reflexes);
+    push_indent(&mut out, 2);
+    let _ = writeln!(out, "\"total_distance\": {}", batch.total_distance);
+    push_indent(&mut out, 1);
+    out.push_str("},\n");
+    push_indent(&mut out, 1);
+    if batch.results.is_empty() {
+        out.push_str("\"results\": []\n}\n");
+        return out;
+    }
+    out.push_str("\"results\": [\n");
+    for (r_idx, res) in batch.results.iter().enumerate() {
+        push_indent(&mut out, 2);
+        out.push_str("{\n");
+        push_indent(&mut out, 3);
+        out.push_str("\"id\": ");
+        push_json_str(&mut out, &res.id);
+        out.push_str(",\n");
+        push_indent(&mut out, 3);
+        out.push_str("\"proto\": ");
+        push_json_str(&mut out, &format_word(&res.proto, spaced));
+        out.push_str(",\n");
+        push_indent(&mut out, 3);
+        out.push_str("\"from_stage\": ");
+        push_json_str(&mut out, &res.from_stage);
+        out.push_str(",\n");
+        push_indent(&mut out, 3);
+        let _ = writeln!(out, "\"all_matched\": {},", res.all_matched());
+        push_indent(&mut out, 3);
+        let _ = writeln!(out, "\"matched_count\": {},", res.matched_count);
+        push_indent(&mut out, 3);
+        let _ = writeln!(out, "\"total_count\": {},", res.total_count);
+        push_indent(&mut out, 3);
+        let _ = writeln!(out, "\"total_distance\": {},", res.total_distance);
+        push_indent(&mut out, 3);
+        if res.comparisons.is_empty() {
+            out.push_str("\"comparisons\": {}\n");
+        } else {
+            out.push_str("\"comparisons\": {\n");
+            let cmp_len = res.comparisons.len();
+            for (c_idx, (stage_id, cmp)) in res.comparisons.iter().enumerate() {
+                push_indent(&mut out, 4);
+                push_json_str(&mut out, stage_id);
+                out.push_str(": {\n");
+                push_indent(&mut out, 5);
+                out.push_str("\"predicted\": ");
+                push_json_str(&mut out, &format_word(&cmp.predicted, spaced));
+                out.push_str(",\n");
+                push_indent(&mut out, 5);
+                out.push_str("\"attested\": ");
+                push_json_str(&mut out, &format_word(&cmp.attested, spaced));
+                out.push_str(",\n");
+                push_indent(&mut out, 5);
+                let _ = writeln!(out, "\"exact_match\": {},", cmp.exact_match);
+                push_indent(&mut out, 5);
+                let _ = writeln!(out, "\"segmental_match\": {},", cmp.segmental_match);
+                push_indent(&mut out, 5);
+                let _ = writeln!(out, "\"distance\": {},", cmp.distance);
+                push_indent(&mut out, 5);
+                if cmp.alignment.columns().is_empty() {
+                    out.push_str("\"alignment\": []\n");
+                } else {
+                    out.push_str("\"alignment\": [\n");
+                    let cols = cmp.alignment.columns();
+                    for (a_idx, pair) in cols.iter().enumerate() {
+                        push_indent(&mut out, 6);
+                        out.push_str("{ \"predicted\": ");
+                        let left = format_segment_opt(pair.left.as_ref());
+                        push_json_opt_str(&mut out, left.as_deref());
+                        out.push_str(", \"attested\": ");
+                        let right = format_segment_opt(pair.right.as_ref());
+                        push_json_opt_str(&mut out, right.as_deref());
+                        out.push_str(" }");
+                        if a_idx + 1 < cols.len() {
+                            out.push(',');
+                        }
+                        out.push('\n');
+                    }
+                    push_indent(&mut out, 5);
+                    out.push_str("]\n");
+                }
+                push_indent(&mut out, 4);
+                out.push('}');
+                if c_idx + 1 < cmp_len {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            push_indent(&mut out, 3);
+            out.push_str("}\n");
+        }
+        push_indent(&mut out, 2);
+        out.push('}');
+        if r_idx + 1 < batch.results.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    push_indent(&mut out, 1);
+    out.push_str("]\n}\n");
+    out
 }
 
 fn format_run_text(rows: &[RunRow]) -> String {
@@ -939,5 +1539,121 @@ mod tests {
         );
 
         assert_eq!(escape_markdown_cell("a|b"), "a\\|b");
+    }
+
+    #[test]
+    fn formats_align_correspondences_and_verify_across_all_formats()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use phonengine::{
+            ApplicationMode, Backness, CognateSet, CorrespondenceConfig, DialectNode, DialectTree,
+            DistanceWeights, FeatureBundle, Height, Inventory, Manner, Pattern, Place,
+            ProtoHypothesis, ReplacementItem, Rule, VerifyConfig, align_cognates,
+            extract_correspondences, verify_proto_batch,
+        };
+        use std::collections::BTreeMap;
+
+        let mut inv = Inventory::new();
+        inv.insert(
+            "v",
+            FeatureBundle::consonant(Manner::Fricative, Place::Labiodental, true),
+        )?;
+        inv.insert(
+            "t",
+            FeatureBundle::consonant(Manner::Stop, Place::Alveolar, false),
+        )?;
+        inv.insert(
+            "d",
+            FeatureBundle::consonant(Manner::Stop, Place::Alveolar, true),
+        )?;
+        inv.insert(
+            "i",
+            FeatureBundle::vowel(Height::High, Backness::Front, false),
+        )?;
+        inv.insert(
+            "a",
+            FeatureBundle::vowel(Height::Low, Backness::Central, false),
+        )?;
+        inv.insert(
+            "ə",
+            FeatureBundle::vowel(Height::MidHigh, Backness::Central, false),
+        )?;
+
+        let set = CognateSet::new(
+            "life",
+            BTreeMap::from([
+                ("french".to_owned(), Word::from_spaced("v ˈi ə", &inv)?),
+                ("italian".to_owned(), Word::from_spaced("v ˈi t a", &inv)?),
+                ("spanish".to_owned(), Word::from_spaced("v ˈi d a", &inv)?),
+            ]),
+        )?;
+        let aligned = align_cognates(&set, &DistanceWeights::default());
+
+        let align_text = format_align(std::slice::from_ref(&aligned), OutputFormat::Text);
+        assert!(align_text.starts_with("life (cost: 30)\n"));
+        assert!(align_text.contains("french"));
+        assert!(align_text.contains('-'));
+        let align_md = format_align(std::slice::from_ref(&aligned), OutputFormat::Markdown);
+        assert!(align_md.contains("## life (cost: 30)"));
+        assert!(align_md.contains("| Variety | 1 | 2 | 3 | 4 |"));
+        let align_json = format_align(std::slice::from_ref(&aligned), OutputFormat::Json);
+        assert!(align_json.contains("\"command\": \"align\""));
+        assert!(align_json.contains("\"cost\": 30"));
+        assert!(align_json.contains("\"french\": null, \"italian\": \"t\", \"spanish\": \"d\""));
+
+        let table = extract_correspondences(
+            std::slice::from_ref(&aligned),
+            &CorrespondenceConfig {
+                min_frequency: 1,
+                include_identity: false,
+            },
+        )?;
+        let corr_text = format_correspondences(&table, OutputFormat::Text);
+        assert!(corr_text.contains("french"));
+        assert!(corr_text.contains("Count"));
+        assert!(corr_text.contains("yes"));
+        let corr_md = format_correspondences(&table, OutputFormat::Markdown);
+        assert!(corr_md.contains("| french | italian | spanish | Count | Regular | Cognates |"));
+        let corr_json = format_correspondences(&table, OutputFormat::Json);
+        assert!(corr_json.contains("\"command\": \"correspondences\""));
+        assert!(corr_json.contains("\"position\": \"medial\""));
+
+        let voice = Rule::new(
+            "voice",
+            "t > d",
+            vec![Pattern::Literal("t".to_owned())],
+            vec![ReplacementItem::Literal("d".to_owned())],
+            vec![],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        let tree = DialectTree::new(vec![
+            DialectNode::new("root", "Root", None, vec![]),
+            DialectNode::new("es", "Spanish", Some("root".to_owned()), vec![voice]),
+        ])?;
+        let hyp = ProtoHypothesis::new(
+            "life",
+            Word::from_spaced("v ˈi t a", &inv)?,
+            None,
+            BTreeMap::from([("es".to_owned(), Word::from_spaced("v ˈi t a", &inv)?)]),
+        )?;
+        let batch = verify_proto_batch(&tree, &inv, &[hyp], &VerifyConfig::default())?;
+
+        let verify_text = format_verify("root", false, &batch, false, OutputFormat::Text);
+        assert!(verify_text.contains("[MISMATCH] life: *vˈita"));
+        assert!(verify_text.contains("predicted vˈida != attested vˈita (distance: 2)"));
+        assert!(
+            verify_text.contains(
+                "Summary: 0/1 hypotheses matched, 0/1 reflexes matched, total distance: 2"
+            )
+        );
+        let verify_md = format_verify("root", false, &batch, false, OutputFormat::Markdown);
+        assert!(verify_md.contains("## life — *vˈita (from: root)"));
+        assert!(verify_md.contains("| es | vˈida | vˈita | no | 2 |"));
+        assert!(verify_md.contains("## Summary"));
+        let verify_json = format_verify("root", false, &batch, false, OutputFormat::Json);
+        assert!(verify_json.contains("\"command\": \"verify\""));
+        assert!(verify_json.contains("\"all_matched\": false"));
+        assert!(verify_json.contains("\"distance\": 2"));
+        Ok(())
     }
 }
