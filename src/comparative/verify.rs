@@ -542,6 +542,40 @@ mod tests {
                 target_stage: "east".to_owned(),
             })
         );
+
+        // Rule evaluation failure inside the dialect tree wraps in `ComparativeError::Engine`.
+        let broken_rule = Rule::new(
+            "bad_literal",
+            "p > z (z missing from inventory)",
+            vec![Pattern::Literal("p".to_owned())],
+            vec![ReplacementItem::Literal("z".to_owned())],
+            vec![],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        let broken_tree = DialectTree::new(vec![
+            DialectNode::new("proto", "Proto", None, vec![]),
+            DialectNode::new(
+                "broken",
+                "Broken",
+                Some("proto".to_owned()),
+                vec![broken_rule],
+            ),
+        ])?;
+        let broken_hyp = ProtoHypothesis::new(
+            "h_engine_err",
+            Word::from_spaced("p a", &inv)?,
+            None,
+            BTreeMap::from([("broken".to_owned(), Word::from_spaced("p a", &inv)?)]),
+        )?;
+        let err = verify_proto(&broken_tree, &inv, &broken_hyp, &VerifyConfig::default());
+        assert!(matches!(
+            err,
+            Err(ComparativeError::Engine {
+                ref hypothesis_id,
+                ..
+            }) if hypothesis_id == "h_engine_err"
+        ));
         Ok(())
     }
 }

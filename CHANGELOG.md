@@ -6,16 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-10
+
+Third release of PhonEngine covering Milestone 6 (`M6: Comparative reconstruction`): exact integer phonological distance over `FeatureBundle`, deterministic pairwise and progressive multiple cognate alignment, regular sound-correspondence tables, proto-form verification against a `DialectTree`, and the `align`, `correspondences`, and `verify` CLI subcommands.
+
 ### Added
 
 - Milestone 6 specification in `SPEC.md` defining the `std`-only `src/comparative/` module (exact integer feature distance over `FeatureBundle`, deterministic pairwise Needleman-Wunsch and progressive Sum-of-Pairs multiple cognate alignment, regular sound-correspondence tables, proto-form verification against a `DialectTree` with `derive_from_stage` and optional `ignore_stress`, and `ComparativeError`) plus the CLI subcommands `align`, `correspondences`, and `verify` (with TSV input tables, deterministic `text`/`markdown`/`json` formats, `--check`, and `CliError` extensions).
 - `DialectTree::derive_from_stage` in `src/engine/dialect.rs` to derive intermediate proto-forms across strict descendants without re-applying the starting stage's own rules.
 - `std`-only comparative reconstruction module (`src/comparative/`, re-exported from `src/lib.rs`) implementing exact integer phonological distance (`DistanceWeights`, `manner_distance`, `feature_distance`, `segment_distance`), deterministic Needleman-Wunsch pairwise alignment (`align_pair`), float-free `u128` UPGMA + exact Sum-of-Pairs progressive multiple alignment (`CognateSet`, `MultiAlignment`, `align_cognates`), regular sound-correspondence table extraction (`CorrespondenceTable`, `extract_correspondences`), proto-form verification against a `DialectTree` (`ProtoHypothesis`, `VerifyConfig`, `verify_proto`, `verify_proto_batch`), `ComparativeError`, unit tests, and external integration tests (`tests/comparative.rs`) against the bundled Romance and Greek historical grammars.
 - Comparative CLI subcommands (`align`, `correspondences`, `verify`) in `src/cli/` supporting positional forms and UTF-8 TSV cognates/hypotheses tables, `--min-freq`, `--no-identity`, `--from-stage`, `--ignore-stress`, `--check` exit-code semantics, deterministic `text`/`markdown`/`json` export, extended `CliError` variants, bundled comparative fixtures (`tests/fixtures/romance_cognates.tsv`, `tests/fixtures/greek_hypotheses.tsv`), and end-to-end binary tests in `tests/cli.rs`.
+- Opened GitHub milestones `M7: Automated proto-form reconstruction` and `M8: Syllable structure and prosodic phonology`, and added edge-case regression tests from the Milestone 6 audit (4-variety UPGMA cluster merges and empty words, `ComparativeError::Engine` propagation in `verify_proto`, and `verify --check -o <PATH>` with CRLF / omitted trailing stage cells).
 
 ### Changed
 
-- Updated `README.md` (CLI usage examples, Project structure tree, and Roadmap) and `SPEC.md` to mark Milestone 6 completed.
+- Updated `README.md` (CLI usage examples, Project structure tree, and Roadmap) and `SPEC.md` to mark Milestone 6 completed, clarify `ProtoHypothesis::new` / `CliError::UnknownStage` edge cases, and document planned Milestones 7 and 8.
+- Bumped crate version to `0.3.0` in `Cargo.toml` / `Cargo.lock` and updated `AGENTS.md` and `.github/ISSUE_TEMPLATE/*.yml` for Milestone 6 closure and Milestones 7–8.
 
 ## [0.2.0] - 2026-11-27
 
@@ -62,6 +68,7 @@ First release of PhonEngine: deterministic phonological evolution and comparativ
   - `CliError` with path/stream context (`Io`, `Dsl`, `EmptyInventory`, `Tokenize`, `SpacedParse`, `Engine`, `MissingStage`, `UnexpectedStage`, `CompareRequiresDialectTree`, `DuplicateStageSelection`, `UnknownStage`, `StdinConflict`) and exit codes `0`, `1`, and `2`.
 - **Test suites**: unit tests across all public modules plus external integration suites in `tests/golden_mvp.rs`, `tests/dsl_mvp.rs`, `tests/dialect_tree.rs`, and `tests/cli.rs`.
 
-[Unreleased]: https://github.com/EGCGAP04/phonengine/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/EGCGAP04/phonengine/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/EGCGAP04/phonengine/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/EGCGAP04/phonengine/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/EGCGAP04/phonengine/releases/tag/v0.1.0

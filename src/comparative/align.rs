@@ -688,4 +688,72 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn align_cognates_handles_four_variety_cluster_merges_and_empty_words()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let inv = sample_inventory()?;
+        let w = DistanceWeights::default();
+
+        // Two close pairs: `{d1, d3}` (`p a t a` / `p a d a`) and `{d2, d4}` (`b e` / `b ə`).
+        // UPGMA merges `{d1, d3}` and `{d2, d4}` first, then merges two 2-row profiles
+        // (`k_left = 2, k_right = 2`) exercising canonical row reordering and `(None, None)` pairs.
+        let quad = CognateSet::new(
+            "quad",
+            BTreeMap::from([
+                ("d1".to_owned(), Word::from_spaced("p a t a", &inv)?),
+                ("d2".to_owned(), Word::from_spaced("b e", &inv)?),
+                ("d3".to_owned(), Word::from_spaced("p a d a", &inv)?),
+                ("d4".to_owned(), Word::from_spaced("b ə", &inv)?),
+            ]),
+        )?;
+        let aligned = align_cognates(&quad, &w);
+        assert_eq!(aligned.varieties(), &["d1", "d2", "d3", "d4"]);
+        assert_eq!(aligned.len(), 4);
+        assert!(
+            aligned
+                .columns()
+                .iter()
+                .all(|col| col.iter().any(Option::is_some))
+        );
+        // Reconstructing each row without gaps recovers the exact original words.
+        for (variety, expected_word) in quad.forms() {
+            let recovered: Vec<Segment> = aligned
+                .row(variety)
+                .unwrap_or_default()
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            assert_eq!(Word::new(recovered), *expected_word);
+        }
+
+        // Empty words: all empty -> 0 columns, 0 cost; mixed empty + non-empty -> exact gap cost.
+        let empty = Word::new(vec![]);
+        let all_empty = CognateSet::new(
+            "all_empty",
+            BTreeMap::from([
+                ("a".to_owned(), empty.clone()),
+                ("b".to_owned(), empty.clone()),
+                ("c".to_owned(), empty.clone()),
+            ]),
+        )?;
+        let empty_aligned = align_cognates(&all_empty, &w);
+        assert!(empty_aligned.is_empty());
+        assert_eq!(empty_aligned.cost(), 0);
+
+        let mixed_empty = CognateSet::new(
+            "mixed_empty",
+            BTreeMap::from([
+                ("a".to_owned(), Word::from_spaced("p a", &inv)?),
+                ("b".to_owned(), empty),
+                ("c".to_owned(), Word::from_spaced("p a", &inv)?),
+            ]),
+        )?;
+        let mixed_aligned = align_cognates(&mixed_empty, &w);
+        assert_eq!(mixed_aligned.len(), 2);
+        // Two columns each with `(p, None, p)` and `(a, None, a)` -> 2 * (10 + 10) = 40.
+        assert_eq!(mixed_aligned.cost(), 40);
+        Ok(())
+    }
 }
