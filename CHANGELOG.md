@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Milestone 6 specification in `SPEC.md` defining the `std`-only `src/comparative/` module (exact integer feature distance over `FeatureBundle`, deterministic pairwise Needleman-Wunsch and progressive Sum-of-Pairs multiple cognate alignment, regular sound-correspondence tables, proto-form verification against a `DialectTree` with `derive_from_stage` and optional `ignore_stress`, and `ComparativeError`) plus the CLI subcommands `align`, `correspondences`, and `verify` (with TSV input tables, deterministic `text`/`markdown`/`json` formats, `--check`, and `CliError` extensions).
+
 ## [0.2.0] - 2026-11-27
 
 Second release of PhonEngine covering Milestone 5 (`M5: Phonological expressiveness`): prosodic stress constraints and mutations, alpha feature assimilation/dissimilation variables, multi-context/optional environments, and real-world historical grammar examples.

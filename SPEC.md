@@ -16,8 +16,8 @@ mediante leyes fonéticas ordenadas hacia uno o más dialectos hijos.
    no se registran) y la forma final.
 4. **Determinismo total**: Prohibido iterar sobre estructuras no ordenadas (`HashMap`, `HashSet`)
    en el núcleo o en serialización. Usar `BTreeMap`, `BTreeSet` o `Vec`.
-5. **Núcleo `std`-only**: `phonology`, `engine` y `dsl` usan exclusivamente la librería estándar
-   de Rust. Crates externos solo en `cli` (Hito 4).
+5. **Núcleo `std`-only**: `phonology`, `engine`, `dsl` y `comparative` usan exclusivamente la
+   librería estándar de Rust. Crates externos solo en `cli` (Hito 4).
 6. **Convención Unicode**: Toda entrada debe estar en UTF-8 NFC. En el Hito 1 los segmentos se
    ingresan separados por espacios (`v i t a m`, con prefijo `ˈ`/`ˌ` opcional para el acento:
    `v ˈi t a m`); en el Hito 2 el tokenizador *maximal munch*
@@ -151,6 +151,7 @@ mediante leyes fonéticas ordenadas hacia uno o más dialectos hijos.
   - `StageTrace { stage_id: String, stage_name: String, trace: DerivationTrace }`: envuelve la derivación de una etapa (omitiendo pasos vacuos en `trace`).
   - `DialectTree::derive_stage(&self, initial: &Word, target_stage: &str, inventory: &Inventory) -> Result<DialectTrace, EngineError>`: ejecuta las etapas en orden cronológico a lo largo del camino raíz → `target_stage`, devolviendo `DialectTrace { initial, target_stage, stages: Vec<StageTrace>, final_word }` (o `Err(EngineError::UnknownStage)` si `target_stage` no existe; los errores de una etapa llegan envueltos en `EngineError::StageFailed`).
   - `DialectTree::derive_tree(&self, initial: &Word, inventory: &Inventory) -> Result<TreeDerivation, EngineError>`: recorre todo el árbol en orden topológico/DFS determinista **reutilizando** el `final_word` de cada etapa padre al evaluar sus hijas (sin recalcular ancestros compartidos). Expone `root_id()`, `initial()`, `stages() -> &BTreeMap<String, StageTrace>`, `word_at(stage_id) -> Option<&Word>`, `path_to(stage_id) -> Option<Vec<&StageTrace>>` y `leaf_outcomes() -> BTreeMap<&str, &Word>` (base directa para comparación de dialectos).
+  - `DialectTree::derive_from_stage(&self, word_at_stage: &Word, start_stage: &str, inventory: &Inventory) -> Result<TreeDerivation, EngineError>` (Hito 6): trata `word_at_stage` como la forma **ya producida al finalizar `start_stage`** (registra un `StageTrace` sin pasos para `start_stage` con `initial == final == word_at_stage`) y deriva deterministamente solo sus descendientes estrictos aplicando las reglas de cada etapa descendiente. Devuelve `Err(EngineError::UnknownStage)` si `start_stage` no existe en el árbol. Permite verificar protoformas de subgrupos intermedios (p. ej. `proto_greek` o `western_romance`) sin volver a aplicar las reglas que condujeron hasta `start_stage`.
 
 ## Estructura de módulos
 ```text
@@ -160,14 +161,16 @@ src/
 ├── phonology/       # Features, Pattern/Mutation, Segment, Inventory, Word
 ├── engine/          # Rule, Context (local y ZeroOrMore), Applier (3 modos), DialectTree, DerivationTrace, Errors
 ├── dsl/             # Lexer, parser recursive descent (`Program`, incl. `stage`), diagnósticos y maximal munch
-└── cli/             # Comandos `run`, `trace`, `compare`, `CliError` y exportación a texto / Markdown / JSON
+├── comparative/     # Distancia fonológica, alineamiento por pares/múltiple, correspondencias y verificación de protoformas (Hito 6)
+└── cli/             # Comandos `run`, `trace`, `compare`, `align`, `correspondences`, `verify`, `CliError` y exportación a texto / Markdown / JSON
 tests/
-├── fixtures/        # Casos de prueba golden (TSV)
+├── fixtures/        # Casos de prueba golden y tablas comparativas (TSV)
 ├── golden_mvp.rs    # Suite de integración contra fixtures
 ├── dsl_mvp.rs       # Suite de integración DSL + maximal munch
 ├── dialect_tree.rs  # Suite de integración de árboles de dialectos, bloques stage y modos direccionales
 ├── cli.rs           # Suite de integración end-to-end del binario CLI
-└── examples.rs      # Suite de integración de gramáticas históricas reales (Hito 5)
+├── examples.rs      # Suite de integración de gramáticas históricas reales (Hito 5)
+└── comparative.rs   # Suite de integración de reconstrucción comparativa (Hito 6)
 examples/            # Gramáticas históricas reales en DSL (Hito 5)
 ├── latin_to_romance.phon
 └── pie_to_greek.phon
@@ -179,7 +182,7 @@ examples/            # Gramáticas históricas reales en DSL (Hito 5)
 - **Hito 3 (Completado)**: Árbol de dialectos y etapas cronológicas (`DialectTree`, bloques `stage` en DSL), modos direccionales (`LeftToRight`, `RightToLeft`) y contextos no locales (`ZeroOrMore`). Incluye las correcciones de la revisión de los Hitos 0–3: herencia de acento en reemplazos literales, validación de `#` y de inserciones, errores con contexto de regla y etapa, acento en el formato espaciado y diagnósticos del DSL.
 - **Hito 4 (Completado)**: CLI con `clap` (`run`, `trace`, `compare`), `Word::to_compact` y exportación determinista a texto plano, Markdown y JSON (serializado a mano, sin `serde`).
 - **Hito 5 (Completado)**: Expresividad fonológica — restricciones y mutaciones de acento (`StressMatch`, `StressUpdate`, `LiteralStress`), variables de asimilación/disimilación $\alpha$, entornos múltiples (`|`) y elementos opcionales (`(X)`), más gramáticas históricas reales en `examples/` verificadas por integración.
-- **Hito 6 (Planificado)**: Reconstrucción comparativa — alineamiento determinista de cognados por distancia sobre `FeatureBundle`, extracción de tablas de correspondencias sonoras regulares y verificación de protoformas contra un `DialectTree`.
+- **Hito 6 (En progreso)**: Reconstrucción comparativa — módulo `src/comparative/` (`std`-only, aritmética entera exacta) con distancia fonológica sobre `FeatureBundle`, alineamiento determinista por pares y múltiple, extracción de tablas de correspondencias sonoras regulares y verificación de protoformas contra un `DialectTree`, más los subcomandos CLI `align`, `correspondences` y `verify`.
 
 ## Lenguaje DSL y tokenizador maximal munch (`src/dsl/`)
 
@@ -370,11 +373,148 @@ rule unstressed_syncope:
   V[-stressed] > ∅ / C (r) _ C V | V C _ C #
 ```
 
+## Reconstrucción comparativa (`src/comparative/`, Hito 6)
+
+### Principios y organización
+- Módulo público `src/comparative/` reexportado desde `src/lib.rs`, estrictamente `std`-only y determinista (`BTreeMap`, `BTreeSet`, `Vec`).
+- **Aritmética entera exacta**: toda distancia, costo de alineamiento y comparación de promedios en árboles guía opera con enteros sin signo (`u32`, `u64`, `u128`) y sumas saturantes donde corresponda, evitando por completo el punto flotante (`f32`/`f64`), el redondeo y `NaN`.
+- Submódulos internos:
+  - `error.rs`: `ComparativeError` (`Display` + `std::error::Error`).
+  - `distance.rs`: `DistanceWeights`, `manner_distance`, `feature_distance`, `segment_distance`.
+  - `align.rs`: `AlignedPair`, `PairwiseAlignment`, `CognateSet`, `MultiAlignment`, `align_pair`, `align_cognates`.
+  - `correspondence.rs`: `WordPosition`, `SegmentContext`, `CorrespondenceConfig`, `CorrespondenceOccurrence`, `CorrespondenceEntry`, `CorrespondenceTable`, `extract_correspondences`.
+  - `verify.rs`: `ProtoHypothesis`, `VerifyConfig`, `ReflexComparison`, `ProtoVerification`, `BatchVerification`, `verify_proto`, `verify_proto_batch`.
+
+### Distancia fonológica (`src/comparative/distance.rs`)
+- **`DistanceWeights` (`Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `Default`)**:
+  ```rust
+  pub struct DistanceWeights {
+      pub gap_penalty: u32,             // por defecto: 10
+      pub vowel_consonant_penalty: u32, // por defecto: 20
+      pub place_step: u32,              // por defecto: 1
+      pub place_missing: u32,           // por defecto: 4
+      pub height_step: u32,             // por defecto: 2
+      pub height_missing: u32,          // por defecto: 4
+      pub backness_step: u32,           // por defecto: 2
+      pub backness_missing: u32,        // por defecto: 4
+      pub voiced: u32,                  // por defecto: 2
+      pub aspirated: u32,               // por defecto: 2
+      pub palatalized: u32,             // por defecto: 2
+      pub labialized: u32,              // por defecto: 2
+      pub rounded: u32,                 // por defecto: 2
+      pub syllabic: u32,                // por defecto: 4
+      pub long: u32,                    // por defecto: 1
+      pub stress: u32,                  // por defecto: 0
+  }
+  ```
+- **Tabla simétrica de distancia de modo (`manner_distance(a: Manner, b: Manner, weights: &DistanceWeights) -> u32`)**:
+  - Igual `Manner`: `0`.
+  - Obstruyentes entre sí: `Stop`↔`Affricate` = `2`, `Affricate`↔`Fricative` = `2`, `Stop`↔`Fricative` = `4`.
+  - Consonantes sonorantes entre sí: `Lateral`↔`Rhotic` = `3`, `Lateral`↔`Approximant` = `4`, `Rhotic`↔`Approximant` = `4`, `Nasal`↔`Lateral` = `5`, `Nasal`↔`Rhotic` = `5`, `Nasal`↔`Approximant` = `6`.
+  - Obstruyente (`Stop`, `Fricative`, `Affricate`) ↔ consonante sonorante (`Nasal`, `Lateral`, `Rhotic`, `Approximant`): `8`.
+  - `Vowel` ↔ `Approximant` (deslizantes `j`/`w` frente a vocales altas): `6`.
+  - `Vowel` ↔ consonante no aproximante (`Stop`, `Fricative`, `Affricate`, `Nasal`, `Lateral`, `Rhotic`): `weights.vowel_consonant_penalty` (por defecto `20 >= 2 * gap_penalty`, de modo que el alineamiento prefiere huecos antes que forzar consonante contra vocal).
+- **Cálculo de `feature_distance(a: &FeatureBundle, b: &FeatureBundle, weights: &DistanceWeights) -> u32`**:
+  - Suma (con `saturating_add`):
+    1. `manner_distance(a.manner, b.manner, weights)`.
+    2. `place`: si ambos son `Some(p1), Some(p2)`, `|rank(p1) - rank(p2)| * weights.place_step` (usando el orden anteroposterior del enum `Place`: `Bilabial = 0` .. `Glottal = 9`); si solo uno es `Some` y ninguno tiene `Manner::Vowel`, suma `weights.place_missing`; si alguno es `Manner::Vowel`, suma `0` (la diferencia consonante/vocal ya se contabiliza en modo y silabicidad).
+    3. `height`: si ambos son `Some(h1), Some(h2)`, `|rank(h1) - rank(h2)| * weights.height_step` (`High = 0` .. `Low = 3`); si solo uno es `Some` y ambos son `Manner::Vowel`, suma `weights.height_missing`; en caso contrario `0`.
+    4. `backness`: si ambos son `Some(b1), Some(b2)`, `|rank(b1) - rank(b2)| * weights.backness_step` (`Front = 0` .. `Back = 2`); si solo uno es `Some` y ambos son `Manner::Vowel`, suma `weights.backness_missing`; en caso contrario `0`.
+    5. Por cada rasgo booleano en que `a` y `b` difieran, suma su peso (`voiced`, `aspirated`, `palatalized`, `labialized`, `rounded`, `syllabic`, `long`).
+  - Propiedades garantizadas: no negatividad, simetría (`feature_distance(a, b, w) == feature_distance(b, a, w)`) e identidad (`feature_distance(a, a, w) == 0`).
+- **`segment_distance(a: &Segment, b: &Segment, weights: &DistanceWeights) -> u32`**:
+  - `feature_distance(&a.bundle, &b.bundle, weights).saturating_add(if a.stress == b.stress { 0 } else { weights.stress })`. Con el valor por defecto `weights.stress == 0`, el alineamiento depende únicamente de `FeatureBundle`, aunque puede activarse peso prosódico configurando `DistanceWeights`.
+
+### Alineamiento determinista de cognados (`src/comparative/align.rs`)
+- **Alineamiento por pares (`align_pair`)**:
+  - `AlignedPair { pub left: Option<Segment>, pub right: Option<Segment> }` (nunca `(None, None)`).
+  - `PairwiseAlignment`: almacena `columns: Vec<AlignedPair>` y `cost: u64`; expone `columns()`, `cost()`, `len()` e `is_empty()`.
+  - `align_pair(left: &Word, right: &Word, weights: &DistanceWeights) -> PairwiseAlignment`: Needleman-Wunsch global de minimización de costo en tiempo y espacio $O(|left| \cdot |right|)$ sobre tabla `u64`:
+    - Casos base: `dp[0][0] = 0`, `dp[i][0] = i * gap_penalty`, `dp[0][j] = j * gap_penalty`.
+    - Transición en `(i, j)` (`i >= 1, j >= 1`): evalúa `diag = dp[i - 1][j - 1] + segment_distance(left[i - 1], right[j - 1], weights)`, `up = dp[i - 1][j] + gap_penalty` (hueco en `right`) y `left_move = dp[i][j - 1] + gap_penalty` (hueco en `left`).
+    - **Desempate estrictamente determinista**: a igual costo mínimo, prevalece siempre `diag` > `up` > `left_move`.
+- **Conjunto de cognados (`CognateSet`)**:
+  - `CognateSet::new(id: impl Into<String>, forms: BTreeMap<String, Word>) -> Result<Self, ComparativeError>`.
+  - Valida que `id` no sea vacío ni solo espacios (`EmptyCognateId`), que ningún nombre de variedad sea vacío ni solo espacios (`EmptyVarietyId`) y que existan al menos 2 variedades (`InsufficientVarieties`). Expone `id()` y `forms()`.
+- **Alineamiento múltiple progresivo (`align_cognates`)**:
+  - `MultiAlignment`: almacena `cognate_id: String`, `varieties: Vec<String>` (en orden lexicográfico estricto), `columns: Vec<Vec<Option<Segment>>>` (cada columna tiene longitud `varieties.len()` y contiene al menos un `Some`) y `cost: u64` (costo exacto *Sum-of-Pairs*). Expone `cognate_id()`, `varieties()`, `columns()`, `cost()`, `len()`, `is_empty()` y `row(variety) -> Option<Vec<Option<&Segment>>>`.
+  - `align_cognates(set: &CognateSet, weights: &DistanceWeights) -> MultiAlignment`:
+    1. Inicializa un perfil de 1 fila por cada variedad en orden lexicográfico.
+    2. Calcula la matriz inicial de distancias por pares $D(u, v) = \text{align\_pair}(w_u, w_v, \text{weights}).\text{cost}()$ para todo $u < v$.
+    3. En cada iteración fusiona el par de clústeres activos $(A, B)$ (con $\min(A) < \min(B)$) que minimiza la distancia media UPGMA $\frac{\sum_{u \in A, v \in B} D(u, v)}{|A| \cdot |B|}$, comparando promedios mediante **multiplicación cruzada exacta en `u128`** (`sum1 * (|A2| * |B2|) < sum2 * (|A1| * |B1|)`) sin punto flotante; ante empates gana el par lexicográficamente menor por `(min_variety(A), min_variety(B))`.
+    4. La fusión de dos perfiles $A$ ($k_A$ filas) y $B$ ($k_B$ filas) ejecuta Needleman-Wunsch de perfil con costo **Sum-of-Pairs entero exacto**:
+       - `diag(col_A, col_B)`: $\sum_{x \in col_A} \sum_{y \in col_B} c(x, y)$, donde $c(\text{Some}(a), \text{Some}(b)) = \text{segment\_distance}(a, b)$, $c(\text{Some}(\_), \text{None}) = c(\text{None}, \text{Some}(\_)) = \text{gap\_penalty}$ y $c(\text{None}, \text{None}) = 0$.
+       - `up(col_A)`: $\text{non\_gaps}(col_A) \cdot k_B \cdot \text{gap\_penalty}$.
+       - `left_move(col_B)`: $k_A \cdot \text{non\_gaps}(col_B) \cdot \text{gap\_penalty}$.
+       - Mismo orden de desempate (`diag` > `up` > `left_move`). Tras fusionar, las filas se reordenan canónicamente por `variety_id`.
+    5. Para 2 variedades, el algoritmo realiza una única fusión con $k_A = k_B = 1$ y coincide exactamente con `align_pair`.
+    6. El `cost` final es el costo *Sum-of-Pairs* exacto sobre todos los pares no ordenados de variedades en todas las columnas del alineamiento resultante.
+
+### Extracción de tablas de correspondencias sonoras (`src/comparative/correspondence.rs`)
+- **`WordPosition` (`Copy`, `Eq`, `Ord`)**: `Initial`, `Medial`, `Final`, `Single` (posición de la columna dentro del alineamiento: `Single` si `len == 1`; `Initial` si `col == 0`; `Final` si `col + 1 == len`; `Medial` en otro caso).
+- **`SegmentContext` (`Clone`, `Eq`, `Ord`)**: `{ pub left: Option<String>, pub right: Option<String> }` — vecinos fonológicos reales de una variedad en esa columna, saltando huecos de alineamiento (`None` indica borde de palabra `#`; los símbolos corresponden a `Segment::symbol`).
+- **`CorrespondenceConfig` (`Copy`, `Eq`, `Default`)**:
+  - `pub min_frequency: usize` (por defecto `2`; `0` es inválido y devuelve `ComparativeError::InvalidMinFrequency`).
+  - `pub include_identity: bool` (por defecto `true`; cuando es `false`, excluye entradas donde todas las variedades presentan exactamente el mismo símbolo no hueco).
+- **`CorrespondenceOccurrence`**: `{ pub cognate_id: String, pub column_index: usize, pub position: WordPosition, pub contexts: Vec<SegmentContext> }` (`contexts` en el mismo orden que `table.varieties()`).
+- **`CorrespondenceEntry`**:
+  - `pub reflexes: Vec<Option<String>>`: tupla de símbolos intrínsecos (`Segment::symbol`, ignorando acento para agrupar reflejos segmentales; `None` representa hueco `∅`) en el orden de `table.varieties()`.
+  - `pub count: usize`: número total de ocurrencias de la tupla.
+  - `pub is_identity: bool`: `true` si y solo si todos los elementos de `reflexes` son `Some(s)` con idéntico `s`.
+  - `pub is_regular: bool`: `count >= min_frequency`.
+  - `pub occurrences: Vec<CorrespondenceOccurrence>`: ordenadas deterministamente según el orden de entrada de los alineamientos y luego por `column_index` ascendente.
+- **`CorrespondenceTable`**:
+  - Almacena `varieties: Vec<String>`, `min_frequency: usize`, `total_cognates: usize`, `total_columns: usize` y `entries: Vec<CorrespondenceEntry>`.
+  - Orden determinista de `entries`: frecuencia descendente (`Reverse(count)`) y desempate lexicográfico por `reflexes`.
+  - Métodos de consulta: `varieties()`, `entries()`, `regular_entries()`, `irregular_entries()`, `non_identity_entries()`, `min_frequency()`, `total_cognates()`, `total_columns()`.
+- **`extract_correspondences(alignments: &[MultiAlignment], config: &CorrespondenceConfig) -> Result<CorrespondenceTable, ComparativeError>`**:
+  - Rechaza `config.min_frequency == 0` (`InvalidMinFrequency`), `alignments.is_empty()` (`EmptyAlignmentList`) y conjuntos de variedades distintos entre alineamientos (`MismatchedVarieties`, evitando confundir un ítem léxico ausente con una elisión fonológica `∅`).
+
+### Verificación de protoformas contra un `DialectTree` (`src/comparative/verify.rs`)
+- **`ProtoHypothesis`**:
+  - `ProtoHypothesis::new(id: impl Into<String>, proto: Word, from_stage: Option<String>, attested: BTreeMap<String, Word>) -> Result<Self, ComparativeError>`.
+  - Valida que `id` no sea vacío (`EmptyHypothesisId`) y que `attested` tenga al menos una etapa atestiguada (`EmptyAttestedSet`) con nombres de etapa no vacíos.
+- **`VerifyConfig` (`Copy`, `Eq`, `Default`)**:
+  - `pub weights: DistanceWeights` (por defecto `DistanceWeights::default()`).
+  - `pub ignore_stress: bool` (por defecto `false`: la coincidencia exacta exige igualdad completa incluyendo `Stress`; cuando es `true`, la comparación ignora `Stress` y el alineamiento usa peso de acento `0`).
+- **`ReflexComparison`**:
+  - `pub stage_id: String`
+  - `pub predicted: Word`
+  - `pub attested: Word`
+  - `pub exact_match: bool` (`predicted == attested` si `!ignore_stress`, o igualdad de símbolos/rasgos ignorando acento si `ignore_stress`)
+  - `pub segmental_match: bool` (igualdad de `symbol` y `bundle` ignorando `stress`, útil para detectar rápidamente discrepancias puramente prosódicas)
+  - `pub alignment: PairwiseAlignment` (alineamiento de `predicted` contra `attested`)
+  - `pub distance: u64` (`alignment.cost()`)
+- **`ProtoVerification`**:
+  - `pub id: String`, `pub proto: Word`, `pub from_stage: String` (resuelto a `tree.root_id()` si `hypothesis.from_stage` era `None`), `pub comparisons: BTreeMap<String, ReflexComparison>`, `pub matched_count: usize`, `pub total_count: usize`, `pub total_distance: u64`.
+  - Método `all_matched(&self) -> bool` (`matched_count == total_count`).
+- **`BatchVerification`**:
+  - `pub results: Vec<ProtoVerification>`, `pub total_hypotheses: usize`, `pub matched_hypotheses: usize`, `pub total_reflexes: usize`, `pub matched_reflexes: usize`, `pub total_distance: u64`, más `all_matched(&self) -> bool`.
+- **`verify_proto` y `verify_proto_batch`**:
+  - Si `from_stage` es `None` o coincide con `tree.root_id()`, deriva mediante `tree.derive_tree(&hypothesis.proto, inventory)` (evaluando también eventuales reglas de la raíz, igual que `run` y `compare`).
+  - Si `from_stage` es `Some(stage_id)` con `stage_id != tree.root_id()`, valida que `stage_id` exista (`UnknownStage`) y deriva mediante `tree.derive_from_stage(&hypothesis.proto, stage_id, inventory)`.
+  - Para cada etapa en `hypothesis.attested`: si no existe en `tree`, devuelve `ComparativeError::UnknownStage`; si existe en `tree` pero no pertenece al subárbol de `from_stage`, devuelve `ComparativeError::StageNotDescendant { from_stage, target_stage }`.
+  - Cualquier fallo del motor al derivar la protoforma se envuelve en `ComparativeError::Engine { hypothesis_id, source }`.
+
+### Errores (`ComparativeError`)
+Implementa `Display` y `std::error::Error` (exponiendo `source()` para `Engine`):
+- `EmptyCognateId`: `CognateSet` con `id` vacío o solo espacios.
+- `EmptyVarietyId`: identificador de variedad vacío o solo espacios.
+- `InsufficientVarieties { cognate_id: String, count: usize }`: `CognateSet` con menos de 2 variedades.
+- `EmptyAlignmentList`: `extract_correspondences` invocado sin alineamientos.
+- `InvalidMinFrequency`: `CorrespondenceConfig::min_frequency == 0`.
+- `MismatchedVarieties { cognate_id: String, expected: Vec<String>, found: Vec<String> }`: alineamientos con distintos conjuntos de variedades en `extract_correspondences`.
+- `EmptyHypothesisId`: `ProtoHypothesis` con `id` vacío o solo espacios.
+- `EmptyAttestedSet { hypothesis_id: String }`: `ProtoHypothesis` sin formas atestiguadas.
+- `UnknownStage { stage_id: String }`: `from_stage` o etapa atestiguada inexistente en el `DialectTree`.
+- `StageNotDescendant { from_stage: String, target_stage: String }`: etapa atestiguada fuera del subárbol de `from_stage`.
+- `Engine { hypothesis_id: String, source: EngineError }`: fallo al derivar la protoforma en el árbol.
+
 ## Interfaz CLI y formatos de exportación (`src/cli/`)
 
 ### Dependencias y arquitectura
 - `clap` (4.x con la feature `derive`, compatible con MSRV 1.88) es la única dependencia externa en `Cargo.toml`.
-- `src/phonology/`, `src/engine/` y `src/dsl/` siguen siendo 100 % `std`-only y nunca importan `clap`.
+- `src/phonology/`, `src/engine/`, `src/dsl/` y `src/comparative/` siguen siendo 100 % `std`-only y nunca importan `clap`.
 - `src/cli/` vive como módulo del binario (`mod cli;` en `src/main.rs`) para que la librería (`src/lib.rs`) no exponga tipos de `clap`.
 - Los lints de `Cargo.toml` (`unsafe_code = "forbid"`, `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`) aplican también a `src/cli/` y `src/main.rs`.
 - Submódulos en `src/cli/`:
@@ -409,6 +549,34 @@ rule unstressed_syncope:
 - Si se omite `--stages`, selecciona todas las etapas hoja del árbol (`TreeDerivation::leaf_outcomes()`) en orden lexicográfico determinista por `stage_id`.
 - Evalúa cada palabra una única vez con `DialectTree::derive_tree` y proyecta los resultados en el orden exacto de las etapas seleccionadas.
 
+#### Formato TSV para tablas comparativas (`align --cognates`, `correspondences`, `verify`, Hito 6)
+- Archivo UTF-8 NFC (elimina un eventual BOM UTF-8 `U+FEFF` inicial).
+- Ignora líneas vacías (o solo espacios) y comentarios que comienzan con `//` o `#` tras recortar espacios iniciales.
+- La primera línea no comentada es la cabecera separada por tabulaciones (`\t`), recortando espacios laterales de cada celda (`trim()`). Rechaza nombres de columna vacíos o duplicados con `CliError::InvalidTable`.
+- Cada fila de datos debe tener exactamente la misma cantidad de columnas que la cabecera (`CliError::InvalidTable` con número de línea 1-based).
+- **Tabla de cognados** (`align --cognates` y `correspondences`): cabecera `id\t<var_1>\t<var_2>[\t<var_3>...]` (primera columna `id`, seguida de al menos 2 variedades distintas). Cada celda de variedad se parsea con `tokenize_word` o `Word::from_spaced` si `--spaced`.
+- **Tabla de hipótesis** (`verify`): cabecera `id\tproto\t<stage_1>[\t<stage_2>...]` (primera columna `id`, segunda `proto`, seguidas de al menos 1 `stage_id` distinto). En las columnas de etapa, una celda vacía o `-` omite esa etapa para esa hipótesis (si todas las etapas de una fila se omiten, devuelve `ComparativeError::EmptyAttestedSet`).
+
+#### `phonengine align <RULES> [--cognates <PATH> | FORMS...] [--spaced] [-f <FORMAT>] [-o <PATH>]` (Hito 6)
+- Usa el inventario de `<RULES>` (debe declarar al menos un `segment`; puede ser `-` para `stdin`).
+- Acepta dos modos mutuamente excluyentes:
+  - **Posicional (`FORMS...`)**: 2 o más formas (`CliError::InsufficientAlignForms` si hay menos de 2). Admite pares `VARIETY=WORD` (rechazando variedades vacías o duplicadas con `CliError::InvalidAlignInput` / `CliError::DuplicateVariety`) o palabras sin prefijo `=` (a las que asigna etiquetas `w1`, `w2`, ...); no se permite mezclar ambos estilos en la misma invocación (`CliError::InvalidAlignInput`).
+  - **Tabla TSV (`-c, --cognates <PATH>`)** o **`stdin`** (si no se pasan `FORMS...` ni `--cognates` y `<RULES>` no es `-`; de lo contrario `CliError::StdinConflict`).
+- En la salida de `align` y en los alineamientos de `verify`, cada celda alineada se formatea como su símbolo precedido de `stress.ipa_marker()` cuando está acentuada (`ˈe`, `ˌo`), o `-` (en `text`/`markdown`) / `null` (en `json`) para huecos.
+
+#### `phonengine correspondences <RULES> <COGNATES> [--min-freq <N>] [--no-identity] [--spaced] [-f <FORMAT>] [-o <PATH>]` (Hito 6)
+- `<COGNATES>`: ruta a la tabla TSV de cognados (o `-` para leerla desde `stdin`; si `<RULES>` también es `-`, devuelve `CliError::StdinConflict`).
+- `--min-freq <N>` (por defecto `2`): frecuencia mínima para marcar `is_regular = true` (`0` devuelve `CliError::Comparative(ComparativeError::InvalidMinFrequency)`).
+- `--no-identity`: excluye correspondencias de identidad (`p : p : p`).
+- Alinea cada conjunto de cognados con `align_cognates` (pesos por defecto) y extrae la tabla con `extract_correspondences`.
+
+#### `phonengine verify <RULES> <HYPOTHESES> [--from-stage <STAGE_ID>] [--ignore-stress] [--check] [--spaced] [-f <FORMAT>] [-o <PATH>]` (Hito 6)
+- Exige que `<RULES>` defina bloques `stage` (`CliError::VerifyRequiresDialectTree` si solo hay reglas planas).
+- `<HYPOTHESES>`: ruta a la tabla TSV de hipótesis (o `-` para `stdin`, validando `CliError::StdinConflict`).
+- `--from-stage <STAGE_ID>`: etapa ancestral de partida (por defecto la raíz del árbol).
+- `--ignore-stress`: ignora diferencias de acento al determinar `exact_match`.
+- `--check`: tras emitir el informe completo en el formato solicitado, sale con código `1` si alguna hipótesis presentó desajustes (`!batch.all_matched()`); sin `--check`, devuelve `0`.
+
 ### Formatos de salida (`text`, `markdown`, `json`)
 
 #### 1. `text`
@@ -427,6 +595,9 @@ rule unstressed_syncope:
   ```
   Si una etapa no tuvo cambios efectivos, imprime `    (no changes)` debajo de su cabecera.
 - **`compare`**: tabla de texto alineada por columnas con cabecera `Input` seguida de cada `<stage_id>` seleccionado y un separador de guiones ajustado al ancho de cada columna (mínimo 3 guiones `---`), sin espacios finales sobrantes por línea aunque la última celda esté vacía (o salida vacía si no hay palabras).
+- **`align`** (Hito 6): por cada conjunto de cognados (separados por una línea en blanco), encabezado `<id> (cost: <cost>)` seguido de una fila por variedad con columnas alineadas y `-` para huecos.
+- **`correspondences`** (Hito 6): tabla alineada por columnas con cabecera `<var_1>  <var_2>  ...  Count  Regular  Cognates` (huecos como `-`, `Regular` como `yes`/`no`, lista ordenada y deduplicada de IDs de cognados separados por coma).
+- **`verify`** (Hito 6): por cada hipótesis, línea `[OK]` o `[MISMATCH]` con `<id>: *<proto> (from: <from_stage>, <matched>/<total>, distance: <d>)`, seguida de cada etapa atestiguada (`  <stage>: <predicted> == <attested> [ok]` o `  <stage>: predicted <predicted> != attested <attested> (distance: <d>)` con las dos filas alineadas debajo cuando no coinciden), y al final la línea resumen `Summary: <m>/<n> hypotheses matched, <mr>/<tr> reflexes matched, total distance: <d>`.
 
 #### 2. `markdown`
 Las celdas de tabla escapan `|` como `\|`.
@@ -438,6 +609,9 @@ Las celdas de tabla escapan `|` como `\|`.
   - Encabezado `## <input> -> <output> (stage: <target_stage>)`
   - Por cada etapa en la ruta: encabezado `### <stage_id> — <stage_name> (<stage_input> -> <stage_output>)`, seguido de la tabla `| Rule ID | Rule | Before | After |` o `_No changes._`.
 - **`compare`**: tabla GFM `| Input | <stage_1> | <stage_2> | ... |` con una fila por palabra.
+- **`align`** (Hito 6): por cada conjunto de cognados, encabezado `## <id> (cost: <cost>)` y tabla GFM `| Variety | 1 | 2 | ... |` con `-` para huecos.
+- **`correspondences`** (Hito 6): tabla GFM `| <var_1> | <var_2> | ... | Count | Regular | Cognates |`.
+- **`verify`** (Hito 6): por cada hipótesis, encabezado `## <id> — *<proto> (from: <from_stage>)` y tabla GFM `| Stage | Predicted | Attested | Match | Distance |`, cerrando con una sección `## Summary` y tabla de totales.
 
 #### 3. `json`
 JSON válido conforme a RFC 8259 generado a mano de forma determinista (indentación de 2 espacios, salto de línea final `\n` y escape completo de caracteres de control, comillas `\"` y barras `\\`). El orden de claves de cada objeto es fijo:
@@ -516,11 +690,98 @@ JSON válido conforme a RFC 8259 generado a mano de forma determinista (indentac
   }
   ```
   (Las claves de `"outcomes"` respetan el mismo orden que el arreglo `"stages"`).
+- **`align`** (Hito 6):
+  ```json
+  {
+    "command": "align",
+    "results": [
+      {
+        "id": "life",
+        "varieties": ["french", "italian", "spanish"],
+        "cost": 30,
+        "columns": [
+          { "french": "v", "italian": "v", "spanish": "v" },
+          { "french": "ˈi", "italian": "ˈi", "spanish": "ˈi" },
+          { "french": null, "italian": "t", "spanish": "d" },
+          { "french": "ə", "italian": "a", "spanish": "a" }
+        ]
+      }
+    ]
+  }
+  ```
+- **`correspondences`** (Hito 6):
+  ```json
+  {
+    "command": "correspondences",
+    "varieties": ["french", "italian", "spanish"],
+    "min_frequency": 2,
+    "total_cognates": 3,
+    "total_columns": 12,
+    "entries": [
+      {
+        "reflexes": { "french": null, "italian": "t", "spanish": "d" },
+        "count": 2,
+        "is_identity": false,
+        "is_regular": true,
+        "occurrences": [
+          {
+            "cognate_id": "life",
+            "column": 2,
+            "position": "medial",
+            "contexts": {
+              "french": { "left": "i", "right": "ə" },
+              "italian": { "left": "i", "right": "a" },
+              "spanish": { "left": "i", "right": "a" }
+            }
+          }
+        ]
+      }
+    ]
+  }
+  ```
+- **`verify`** (Hito 6):
+  ```json
+  {
+    "command": "verify",
+    "from_stage": "classical_latin",
+    "ignore_stress": false,
+    "summary": {
+      "total_hypotheses": 1,
+      "matched_hypotheses": 1,
+      "total_reflexes": 2,
+      "matched_reflexes": 2,
+      "total_distance": 0
+    },
+    "results": [
+      {
+        "id": "life",
+        "proto": "vˈiːtam",
+        "from_stage": "classical_latin",
+        "all_matched": true,
+        "matched_count": 2,
+        "total_count": 2,
+        "total_distance": 0,
+        "comparisons": {
+          "italian": {
+            "predicted": "vˈita",
+            "attested": "vˈita",
+            "exact_match": true,
+            "segmental_match": true,
+            "distance": 0,
+            "alignment": [
+              { "predicted": "v", "attested": "v" }
+            ]
+          }
+        }
+      }
+    ]
+  }
+  ```
 
 ### Errores (`CliError`) y códigos de salida
-- **`0`**: ejecución exitosa (incluye el caso válido de 0 palabras de entrada).
+- **`0`**: ejecución exitosa (incluye el caso válido de 0 palabras de entrada y `verify` sin `--check` cuando el informe se genera correctamente).
 - **`2`**: error de sintaxis o conflicto de argumentos de línea de comandos (manejado por `clap`).
-- **`1`**: error de ejecución (`CliError`), impreso en `stderr` con el prefijo `error: <mensaje>`:
+- **`1`**: error de ejecución (`CliError`), impreso en `stderr` con el prefijo `error: <mensaje>`, o bien `verify --check` cuando al menos una hipótesis presentó desajustes (en este último caso escribe el informe completo sin imprimir `error: ...` en `stderr`):
   - `Io { path: String, source: std::io::Error }`: fallo de lectura/escritura indicando la ruta del archivo o `"stdin"`/`"stdout"`.
   - `Dsl(DslError)`: error de léxico, sintaxis o validación en el archivo de reglas.
   - `EmptyInventory`: el archivo DSL no declara ninguna sentencia `segment`.
@@ -530,6 +791,12 @@ JSON válido conforme a RFC 8259 generado a mano de forma determinista (indentac
   - `MissingStage`: el archivo define bloques `stage` pero `run`/`trace` se invocó sin `--stage`.
   - `UnexpectedStage(String)`: se pasó `--stage` en `run`/`trace` sobre un archivo de reglas planas.
   - `CompareRequiresDialectTree`: `compare` se invocó sobre un archivo sin bloques `stage`.
+  - `VerifyRequiresDialectTree` (Hito 6): `verify` se invocó sobre un archivo sin bloques `stage`.
   - `DuplicateStageSelection(String)`: etapa repetida en `--stages`.
   - `UnknownStage(String)`: etapa solicitada en `--stage` o `--stages` inexistente en el árbol.
-  - `StdinConflict`: `<RULES>` es `-` y no se especificaron palabras por argumentos ni por `--words`.
+  - `StdinConflict`: `<RULES>` es `-` y la entrada de palabras/cognados/hipótesis también requiere `stdin`.
+  - `Comparative(ComparativeError)` (Hito 6): error de validación o evaluación en `src/comparative/`.
+  - `InvalidTable { path: String, line: usize, message: String }` (Hito 6): cabecera o fila inválida en una tabla TSV de cognados o hipótesis.
+  - `InvalidAlignInput(String)` (Hito 6): mezcla de formas etiquetadas (`VARIETY=WORD`) y sin etiquetar, o variedad vacía en `align`.
+  - `InsufficientAlignForms` (Hito 6): menos de 2 formas pasadas posicionalmente a `align`.
+  - `DuplicateVariety(String)` (Hito 6): nombre de variedad repetido en las formas posicionales de `align`.
