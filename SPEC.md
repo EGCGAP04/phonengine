@@ -151,7 +151,7 @@ mediante leyes fonéticas ordenadas hacia uno o más dialectos hijos.
   - `StageTrace { stage_id: String, stage_name: String, trace: DerivationTrace }`: envuelve la derivación de una etapa (omitiendo pasos vacuos en `trace`).
   - `DialectTree::derive_stage(&self, initial: &Word, target_stage: &str, inventory: &Inventory) -> Result<DialectTrace, EngineError>`: ejecuta las etapas en orden cronológico a lo largo del camino raíz → `target_stage`, devolviendo `DialectTrace { initial, target_stage, stages: Vec<StageTrace>, final_word }` (o `Err(EngineError::UnknownStage)` si `target_stage` no existe; los errores de una etapa llegan envueltos en `EngineError::StageFailed`).
   - `DialectTree::derive_tree(&self, initial: &Word, inventory: &Inventory) -> Result<TreeDerivation, EngineError>`: recorre todo el árbol en orden topológico/DFS determinista **reutilizando** el `final_word` de cada etapa padre al evaluar sus hijas (sin recalcular ancestros compartidos). Expone `root_id()`, `initial()`, `stages() -> &BTreeMap<String, StageTrace>`, `word_at(stage_id) -> Option<&Word>`, `path_to(stage_id) -> Option<Vec<&StageTrace>>` y `leaf_outcomes() -> BTreeMap<&str, &Word>` (base directa para comparación de dialectos).
-  - `DialectTree::derive_from_stage(&self, word_at_stage: &Word, start_stage: &str, inventory: &Inventory) -> Result<TreeDerivation, EngineError>` (Hito 6): trata `word_at_stage` como la forma **ya producida al finalizar `start_stage`** (registra un `StageTrace` sin pasos para `start_stage` con `initial == final == word_at_stage`) y deriva deterministamente solo sus descendientes estrictos aplicando las reglas de cada etapa descendiente. Devuelve `Err(EngineError::UnknownStage)` si `start_stage` no existe en el árbol. Permite verificar protoformas de subgrupos intermedios (p. ej. `proto_greek` o `western_romance`) sin volver a aplicar las reglas que condujeron hasta `start_stage`.
+  - `DialectTree::derive_from_stage(&self, word_at_stage: &Word, start_stage: &str, inventory: &Inventory) -> Result<TreeDerivation, EngineError>` (Hito 6): trata `word_at_stage` como la forma **ya producida al finalizar `start_stage`** (registra un `StageTrace` sin pasos para `start_stage` con `initial == final == word_at_stage`) y deriva deterministamente solo sus descendientes estrictos aplicando las reglas de cada etapa descendiente. En el `TreeDerivation` devuelto, `root_id()`, `initial()` y `path_to()` parten desde `start_stage` (no desde la raíz global del árbol). Devuelve `Err(EngineError::UnknownStage)` si `start_stage` no existe en el árbol. Permite verificar protoformas de subgrupos intermedios (p. ej. `proto_greek` o `western_romance`) sin volver a aplicar las reglas que condujeron hasta `start_stage`.
 
 ## Estructura de módulos
 ```text
@@ -304,6 +304,7 @@ stage <id> ["<nombre>"] [from <padre_id>] {
 segment p = [stop, bilabial, -voiced]
 segment b = [stop, bilabial, +voiced]
 segment t = [stop, alveolar, -voiced]
+segment d = [stop, alveolar, +voiced]
 segment r = [rhotic, alveolar, +voiced]
 segment s = [fricative, alveolar, -voiced]
 segment a = [vowel, low, central]
@@ -312,7 +313,7 @@ segment e = [vowel, mid-high, front]
 segment m = [nasal, bilabial, +voiced]
 
 class V = { a, aː, e }
-class C = { p, b, t, r, s, m }
+class C = { p, b, t, d, r, s, m }
 
 rule final_m_loss "Final -m deletion":
   m > ∅ / _ #
@@ -415,11 +416,11 @@ rule unstressed_syncope:
   - Consonantes sonorantes entre sí: `Lateral`↔`Rhotic` = `3`, `Lateral`↔`Approximant` = `4`, `Rhotic`↔`Approximant` = `4`, `Nasal`↔`Lateral` = `5`, `Nasal`↔`Rhotic` = `5`, `Nasal`↔`Approximant` = `6`.
   - Obstruyente (`Stop`, `Fricative`, `Affricate`) ↔ consonante sonorante (`Nasal`, `Lateral`, `Rhotic`, `Approximant`): `8`.
   - `Vowel` ↔ `Approximant` (deslizantes `j`/`w` frente a vocales altas): `6`.
-  - `Vowel` ↔ consonante no aproximante (`Stop`, `Fricative`, `Affricate`, `Nasal`, `Lateral`, `Rhotic`): `weights.vowel_consonant_penalty` (por defecto `20 >= 2 * gap_penalty`, de modo que el alineamiento prefiere huecos antes que forzar consonante contra vocal).
+  - `Vowel` ↔ consonante no aproximante (`Stop`, `Fricative`, `Affricate`, `Nasal`, `Lateral`, `Rhotic`): `weights.vowel_consonant_penalty` (por defecto `20 >= 2 * gap_penalty`, de modo que el alineamiento prefiere huecos antes que forzar una consonante no silábica contra una vocal; para consonantes silábicas como `n̩`, al no sumarse `weights.syllabic`, el costo `20` empata con dos huecos y prevalece `diag`).
 - **Cálculo de `feature_distance(a: &FeatureBundle, b: &FeatureBundle, weights: &DistanceWeights) -> u32`**:
   - Suma (con `saturating_add`):
     1. `manner_distance(a.manner, b.manner, weights)`.
-    2. `place`: si ambos son `Some(p1), Some(p2)`, `|rank(p1) - rank(p2)| * weights.place_step` (usando el orden anteroposterior del enum `Place`: `Bilabial = 0` .. `Glottal = 9`); si solo uno es `Some` y ninguno tiene `Manner::Vowel`, suma `weights.place_missing`; si alguno es `Manner::Vowel`, suma `0` (la diferencia consonante/vocal ya se contabiliza en modo y silabicidad).
+    2. `place`: si ambos son `Some(p1), Some(p2)`, suma `|rank(p1) - rank(p2)| * weights.place_step` (usando el orden anteroposterior del enum `Place`: `Bilabial = 0` .. `Glottal = 9`); si solo uno es `Some`, suma `weights.place_missing` cuando ninguno tiene `Manner::Vowel` y `0` si alguno es `Manner::Vowel` (la diferencia consonante/vocal ya se contabiliza en modo y silabicidad); si ambos son `None`, suma `0`.
     3. `height`: si ambos son `Some(h1), Some(h2)`, `|rank(h1) - rank(h2)| * weights.height_step` (`High = 0` .. `Low = 3`); si solo uno es `Some` y ambos son `Manner::Vowel`, suma `weights.height_missing`; en caso contrario `0`.
     4. `backness`: si ambos son `Some(b1), Some(b2)`, `|rank(b1) - rank(b2)| * weights.backness_step` (`Front = 0` .. `Back = 2`); si solo uno es `Some` y ambos son `Manner::Vowel`, suma `weights.backness_missing`; en caso contrario `0`.
     5. Por cada rasgo booleano en que `a` y `b` difieran, suma su peso (`voiced`, `aspirated`, `palatalized`, `labialized`, `rounded`, `syllabic`, `long`).
@@ -555,14 +556,16 @@ Implementa `Display` y `std::error::Error` (exponiendo `source()` para `Engine`)
 - Archivo UTF-8 NFC (elimina un eventual BOM UTF-8 `U+FEFF` inicial).
 - Ignora líneas vacías (o solo espacios) y comentarios que comienzan con `//` o `#` tras recortar espacios iniciales.
 - La primera línea no comentada es la cabecera separada por tabulaciones (`\t`), recortando espacios laterales de cada celda (`trim()`). Rechaza nombres de columna vacíos o duplicados con `CliError::InvalidTable`.
-- Cada fila de datos debe tener exactamente la misma cantidad de columnas que la cabecera (`CliError::InvalidTable` con número de línea 1-based).
-- **Tabla de cognados** (`align --cognates` y `correspondences`): cabecera `id\t<var_1>\t<var_2>[\t<var_3>...]` (primera columna `id`, seguida de al menos 2 variedades distintas). Cada celda de variedad se parsea con `tokenize_word` o `Word::from_spaced` si `--spaced`.
-- **Tabla de hipótesis** (`verify`): cabecera `id\tproto\t<stage_1>[\t<stage_2>...]` (primera columna `id`, segunda `proto`, seguidas de al menos 1 `stage_id` distinto). En las columnas de etapa, una celda vacía o `-` omite esa etapa para esa hipótesis (si todas las etapas de una fila se omiten, devuelve `ComparativeError::EmptyAttestedSet`).
+- Debe contener **al menos una fila de datos** tras la cabecera (`CliError::InvalidTable` en la línea de cabecera si la tabla está vacía).
+- Cada fila de datos debe tener exactamente la misma cantidad de columnas que la cabecera (`CliError::InvalidTable` con archivo y número de línea 1-based).
+- En ambas tablas, la columna `id` no puede estar vacía ni repetirse entre filas (`CliError::InvalidTable` con archivo y número de línea). Asimismo, cualquier error de tokenización, parseo espaciado o validación por fila/celda se reporta como `CliError::InvalidTable` incluyendo archivo, línea y columna afectada.
+- **Tabla de cognados** (`align --cognates` y `correspondences`): cabecera `id\t<var_1>\t<var_2>[\t<var_3>...]` (primera columna `id`, seguida de al menos 2 variedades distintas). Las celdas de variedad no pueden estar vacías ni ser `-` (`CliError::InvalidTable`, evitando confundir un dato léxico ausente con una elisión fonológica `∅`); cada celda se parsea con `tokenize_word` o `Word::from_spaced` si `--spaced`.
+- **Tabla de hipótesis** (`verify`): cabecera `id\tproto\t<stage_1>[\t<stage_2>...]` (primera columna `id`, segunda `proto`, seguidas de al menos 1 `stage_id` distinto). Todas las etapas de la cabecera deben existir en el `DialectTree` (`CliError::InvalidTable` en la línea de cabecera si alguna es desconocida, incluso si todas sus celdas están omitidas). La columna `proto` no puede estar vacía ni ser `-` (`CliError::InvalidTable`). En las columnas de etapa, una celda vacía o `-` omite esa etapa para esa hipótesis (si todas las etapas de una fila se omiten, devuelve `CliError::InvalidTable` con archivo y línea).
 
 #### `phonengine align <RULES> [--cognates <PATH> | FORMS...] [--spaced] [-f <FORMAT>] [-o <PATH>]` (Hito 6)
 - Usa el inventario de `<RULES>` (debe declarar al menos un `segment`; puede ser `-` para `stdin`).
 - Acepta dos modos mutuamente excluyentes:
-  - **Posicional (`FORMS...`)**: 2 o más formas (`CliError::InsufficientAlignForms` si hay menos de 2). Admite pares `VARIETY=WORD` (rechazando variedades vacías o duplicadas con `CliError::InvalidAlignInput` / `CliError::DuplicateVariety`) o palabras sin prefijo `=` (a las que asigna etiquetas `w1`, `w2`, ...); no se permite mezclar ambos estilos en la misma invocación (`CliError::InvalidAlignInput`).
+  - **Posicional (`FORMS...`)**: 2 o más formas (`CliError::InsufficientAlignForms` si hay menos de 2), agrupadas en un `CognateSet` con `id` fijo `"alignment"`. Admite pares `VARIETY=WORD` (rechazando variedades vacías o duplicadas con `CliError::InvalidAlignInput` / `CliError::DuplicateVariety`) o palabras sin prefijo `=` (a las que asigna etiquetas `w1`, `w2`, ...); no se permite mezclar ambos estilos en la misma invocación y se rechazan formas vacías o `-` (`""`, `"-"`, `VARIETY=`, `VARIETY=-`) con `CliError::InvalidAlignInput`.
   - **Tabla TSV (`-c, --cognates <PATH>`)** o **`stdin`** (si no se pasan `FORMS...` ni `--cognates` y `<RULES>` no es `-`; de lo contrario `CliError::StdinConflict`).
 - En la salida de `align` y en los alineamientos de `verify`, cada celda alineada se formatea como su símbolo precedido de `stress.ipa_marker()` cuando está acentuada (`ˈe`, `ˌo`), o `-` (en `text`/`markdown`) / `null` (en `json`) para huecos.
 
@@ -799,6 +802,6 @@ JSON válido conforme a RFC 8259 generado a mano de forma determinista (indentac
   - `StdinConflict`: `<RULES>` es `-` y la entrada de palabras/cognados/hipótesis también requiere `stdin`.
   - `Comparative(ComparativeError)` (Hito 6): error de validación o evaluación en `src/comparative/`.
   - `InvalidTable { path: String, line: usize, message: String }` (Hito 6): cabecera o fila inválida en una tabla TSV de cognados o hipótesis.
-  - `InvalidAlignInput(String)` (Hito 6): mezcla de formas etiquetadas (`VARIETY=WORD`) y sin etiquetar, o variedad vacía en `align`.
+  - `InvalidAlignInput(String)` (Hito 6): mezcla de formas etiquetadas (`VARIETY=WORD`) y sin etiquetar, variedad vacía o forma vacía / `-` en `align`.
   - `InsufficientAlignForms` (Hito 6): menos de 2 formas pasadas posicionalmente a `align`.
   - `DuplicateVariety(String)` (Hito 6): nombre de variedad repetido en las formas posicionales de `align`.

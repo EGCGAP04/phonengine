@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-12-10
+## [0.3.0] - 2026-12-23
 
 Third release of PhonEngine covering Milestone 6 (`M6: Comparative reconstruction`): exact integer phonological distance over `FeatureBundle`, deterministic pairwise and progressive multiple cognate alignment, regular sound-correspondence tables, proto-form verification against a `DialectTree`, and the `align`, `correspondences`, and `verify` CLI subcommands.
 
@@ -20,8 +20,9 @@ Third release of PhonEngine covering Milestone 6 (`M6: Comparative reconstructio
 
 ### Changed
 
-- Updated `README.md` (CLI usage examples, Project structure tree, and Roadmap) and `SPEC.md` to mark Milestone 6 completed, clarify `ProtoHypothesis::new` / `CliError::UnknownStage` edge cases, and document planned Milestones 7 and 8.
-- Bumped crate version to `0.3.0` in `Cargo.toml` / `Cargo.lock` and updated `AGENTS.md` and `.github/ISSUE_TEMPLATE/*.yml` for Milestone 6 closure and Milestones 7–8.
+- Hardened comparative CLI input validation (`align`, `correspondences`, `verify`): rejected empty/`-` lexical forms in cognates tables, empty/`-` `proto` cells and positional `align` forms, duplicate row IDs, header-only TSV tables (preventing false passes on `verify --check`), and unknown stage columns in `verify` headers even when all cells are omitted, reporting file, line, and column diagnostics via `CliError::InvalidTable`.
+- Updated `README.md` (CLI usage examples, comparative TSV table formats, Project structure tree, and Roadmap), CLI `--help` descriptions, `tests/fixtures/golden_mvp.tsv` trailing newline, and `SPEC.md` (marking Milestone 6 completed, documenting strict TSV validation and `align` / `derive_from_stage` / distance / DSL example clarifications, and listing planned Milestones 7 and 8).
+- Bumped crate version to `0.3.0` in `Cargo.toml` / `Cargo.lock` and updated `AGENTS.md` (including the new `comparative` area label) and `.github/ISSUE_TEMPLATE/*.yml` for Milestone 6 closure and Milestones 7–8.
 
 ## [0.2.0] - 2026-11-27
 
