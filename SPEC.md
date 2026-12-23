@@ -102,18 +102,19 @@ mediante leyes fonéticas ordenadas hacia uno o más dialectos hijos.
   - `WordBoundary` (`#`)
   - `Segment(Pattern)`
   - `Optional(Pattern)` (`(<patrón>)`, Hito 5): elemento opcional (0 o 1 segmento). Se evalúa deterministamente dentro del autómata DP junto con `ZeroOrMore`. Al poder consumir 0 segmentos, `Optional` tampoco ancla inserciones ni cuenta como posición de ligadura garantizada para variables $\alpha$.
-  - `ZeroOrMore(Pattern)`: clausura de Kleene no local (`Patrón*`, p. ej. ley de Grassmann o armonía vocálica). En `matches_left_context` y `matches_right_context` se evalúa de forma determinista mediante alcanzabilidad DP / autómata finito sobre índices usando `Vec<bool>` en tiempo $O(|palabra| \cdot |contexto|)$ (sin recursión ni *backtracking* exponencial ante secuencias como `V* V*`), manteniendo compatibilidad exacta con `WordBoundary` (`#`), `Segment(Pattern)` y `Optional(Pattern)`.
+  - `ZeroOrMore(Pattern)`: clausura de Kleene no local (`Patrón*`, p. ej. ley de Grassmann o armonía vocálica). En `matches_left_context` y `matches_right_context` se evalúa de forma determinista mediante alcanzabilidad DP / autómata finito sobre índices: cuando no hay variables $\alpha$ pendientes de ligar usa `Vec<bool>` en tiempo $O(|palabra| \cdot |contexto|)$ (sin recursión ni *backtracking* exponencial ante secuencias como `V* V*`), manteniendo compatibilidad exacta con `WordBoundary` (`#`), `Segment(Pattern)` y `Optional(Pattern)`; cuando intervienen variables $\alpha$, la tabla de estados queda acotada por `MAX_RULE_VARIABLES`.
 - **Validaciones obligatorias de regla (`RuleError`)**:
   - Rechazar un `id` vacío o formado solo por espacios con `RuleError::EmptyId`.
   - Rechazar inserciones sin anclaje con `RuleError::UnconstrainedInsertion`: cuando `target.is_empty()`, `environments` debe ser no vacío y **cada** rama debe contener al menos un `WordBoundary` o un `Segment(Pattern)`. Un contexto formado solo por elementos `ZeroOrMore` y/u `Optional` coincide en cualquier brecha, así que no restringe la inserción.
   - Rechazar `Mutate { source_index, .. }` fuera de rango (`source_index >= target.len()`) con `RuleError::InvalidSourceIndex`.
   - Rechazar un `WordBoundary` fuera del borde exterior de cada rama del contexto con `RuleError::MisplacedWordBoundary { rule_id }`: en `left` solo puede ser el primer elemento y en `right` solo el último (como máximo uno por lado en cada rama). En otra posición nunca podría coincidir.
-  - Validar variables $\alpha$ y restricciones en patrones/mutaciones (Hito 5):
+  - Validar variables $\alpha$ y restricciones en patrones/mutaciones (Hito 5, ampliado en Hito 7):
     - `InvalidVariableName { rule_id, var }`: nombre de variable vacío o formado solo por espacios.
     - `InvalidVariablePolarity { rule_id, var, field }`: `VarPolarity::Opposite` (`-α`) sobre un campo cuyo dominio no es `Bool`.
     - `IncompatibleVariableDomain { rule_id, var, first, second }`: una misma variable usada en dos dominios distintos dentro de la misma regla (campos booleanos distintos sí pueden compartir una variable de dominio `Bool`, p. ej. `[+stop, αvoiced] > [αaspirated]`).
     - `ConflictingFeatureConstraint { rule_id, field }`: un mismo campo restringido o mutado más de una vez en el mismo patrón o mutación (incluyendo concreto + variable, dos variables sobre el mismo campo, o `stress` concreto + variable de `stress`).
     - `UnboundVariable { rule_id, var }`: variable referenciada en `replacement` que no aparece en ninguna posición de ligadura garantizada (`target` o `ContextElement::Segment` en **todas** las ramas de `environments`; las apariciones dentro de `ZeroOrMore` u `Optional` no garantizan ligadura).
+    - `TooManyVariables { rule_id, count, max }` (Hito 7): una regla no puede declarar más de `MAX_RULE_VARIABLES` (`8`, constante pública exportada desde `engine` y `lib.rs`) nombres distintos de variable $\alpha$. Esta cota limita en el peor caso la tabla de ligaduras en contextos opcionales o repetidos a $2^8 = 256$ estados, evitando consumo no acotado de CPU/memoria ante archivos DSL no confiables.
 - **Modos de ejecución (`ApplicationMode`)**:
   - **`Simultaneous`**: evalúa todas las coincidencias no solapadas de izquierda a derecha sobre un *snapshot* inmutable de la palabra antes de construir la salida (evita cascadas y bucles infinitos).
   - **`LeftToRight`**: pasada única de izquierda a derecha con mutación progresiva sobre la palabra `current` (permite *feeding* y *bleeding* deterministas con terminación garantizada en $O(|palabra|)$):
@@ -127,12 +128,13 @@ mediante leyes fonéticas ordenadas hacia uno o más dialectos hijos.
     - `UnmappedFeatureBundle { rule_id: String, bundle: FeatureBundle }`: una mutación produjo un bundle ausente del inventario.
     - `UnknownSymbol { rule_id: String, symbol: String }`: un `ReplacementItem::Literal` o `LiteralWithStress` no está registrado en el inventario.
     - `UnknownStage(String)`: consulta sobre una etapa inexistente en un `DialectTree`.
+    - `StageNotDescendant { from_stage: String, target_stage: String }` (Hito 7): una etapa objetivo solicitada en `DialectTree::derive_stages` existe en el árbol pero no pertenece al subárbol enraizado en `from_stage`.
     - `InvalidRule(RuleError)`: defensiva, si se violan invariantes de `Rule` durante la evaluación (p. ej. una variable sin ligar al evaluar un reemplazo).
-    - `StageFailed { stage_id: String, source: Box<EngineError> }`: `derive_stage` y `derive_tree` envuelven así cualquier error producido al evaluar las reglas de una etapa.
+    - `StageFailed { stage_id: String, source: Box<EngineError> }`: `derive_stage`, `derive_tree`, `derive_from_stage` y `derive_stages` envuelven así cualquier error producido al evaluar las reglas de una etapa.
   - Todo error de aplicación identifica la regla (`rule_id`) y, dentro de un árbol, la etapa. `Error::source()` de `StageFailed` devuelve el error envuelto, y `Display` encadena el contexto (`stage "attic": rule "a_raising": ...`).
 - **Variables de asimilación y disimilación (notación $\alpha$, Hito 5)**:
   - Orden determinista de ligadura por candidato de `target`: primero se evalúa `target` de izquierda a derecha (posiciones fijas, ligadura única en `VarBindings`). Si `environments` está vacío, la coincidencia es válida con esas ligaduras; de lo contrario se evalúan las ramas en el orden declarado hasta encontrar la primera que coincida.
-  - Dentro de cada rama se propaga `VarBindings` primero por `left` (desde el foco `_` hacia la izquierda) y luego por `right` (desde el foco `_` hacia la derecha). Si múltiples caminos a través de `ZeroOrMore` / `Optional` satisfacen la misma rama con distintas asignaciones, gana deterministamente la asignación ligada más cercana al foco (`_`, menor distancia al foco). Para reglas sin variables (o cuando no quedan variables sin ligar al entrar en un contexto), el emparejador usa el camino rápido `Vec<bool>`.
+  - Dentro de cada rama se propaga `VarBindings` primero por `left` (desde el foco `_` hacia la izquierda) y luego por `right` (desde el foco `_` hacia la derecha). Si múltiples caminos a través de `ZeroOrMore` / `Optional` satisfacen la misma rama con distintas asignaciones, gana deterministamente la asignación ligada más cercana al foco (`_`, menor distancia al foco). Para reglas sin variables (o cuando no quedan variables sin ligar al entrar en un contexto), el emparejador usa el camino rápido `Vec<bool>` en $O(|palabra| \cdot |contexto|)$; con variables pendientes de ligar, el número de estados simultáneos está acotado por `MAX_RULE_VARIABLES`.
 
 ## Árbol de dialectos y etapas cronológicas (`src/engine/dialect.rs`)
 - **Nodos y árbol (`DialectNode`, `DialectTree`)**:
@@ -152,6 +154,11 @@ mediante leyes fonéticas ordenadas hacia uno o más dialectos hijos.
   - `DialectTree::derive_stage(&self, initial: &Word, target_stage: &str, inventory: &Inventory) -> Result<DialectTrace, EngineError>`: ejecuta las etapas en orden cronológico a lo largo del camino raíz → `target_stage`, devolviendo `DialectTrace { initial, target_stage, stages: Vec<StageTrace>, final_word }` (o `Err(EngineError::UnknownStage)` si `target_stage` no existe; los errores de una etapa llegan envueltos en `EngineError::StageFailed`).
   - `DialectTree::derive_tree(&self, initial: &Word, inventory: &Inventory) -> Result<TreeDerivation, EngineError>`: recorre todo el árbol en orden topológico/DFS determinista **reutilizando** el `final_word` de cada etapa padre al evaluar sus hijas (sin recalcular ancestros compartidos). Expone `root_id()`, `initial()`, `stages() -> &BTreeMap<String, StageTrace>`, `word_at(stage_id) -> Option<&Word>`, `path_to(stage_id) -> Option<Vec<&StageTrace>>` y `leaf_outcomes() -> BTreeMap<&str, &Word>` (base directa para comparación de dialectos).
   - `DialectTree::derive_from_stage(&self, word_at_stage: &Word, start_stage: &str, inventory: &Inventory) -> Result<TreeDerivation, EngineError>` (Hito 6): trata `word_at_stage` como la forma **ya producida al finalizar `start_stage`** (registra un `StageTrace` sin pasos para `start_stage` con `initial == final == word_at_stage`) y deriva deterministamente solo sus descendientes estrictos aplicando las reglas de cada etapa descendiente. En el `TreeDerivation` devuelto, `root_id()`, `initial()` y `path_to()` parten desde `start_stage` (no desde la raíz global del árbol). Devuelve `Err(EngineError::UnknownStage)` si `start_stage` no existe en el árbol. Permite verificar protoformas de subgrupos intermedios (p. ej. `proto_greek` o `western_romance`) sin volver a aplicar las reglas que condujeron hasta `start_stage`.
+  - `DialectTree::derive_stages(&self, initial: &Word, from_stage: Option<&str>, target_stages: &[&str], inventory: &Inventory) -> Result<TreeDerivation, EngineError>` (Hito 7): derivación parcial determinista restringida exclusivamente a la unión de los caminos `resolved_from → target` para cada `target` en `target_stages` (reutilizando ancestros compartidos y compartiendo el mismo núcleo de recorrido topológico que `derive_tree` y `derive_from_stage`).
+    - Resuelve `resolved_from = from_stage.unwrap_or_else(|| self.root_id())` y valida que exista (`EngineError::UnknownStage`).
+    - Si `from_stage` es `None` o coincide con `self.root_id()`, aplica también las reglas de la raíz (coherente con `derive_tree`, `run` y `compare`). Si `from_stage` es `Some(s)` con `s != self.root_id()`, trata `initial` como forma ya producida al finalizar `s` sin re-aplicar sus reglas (coherente con `derive_from_stage`).
+    - Valida cada etapa de `target_stages`: devuelve `EngineError::UnknownStage` si no existe en el árbol o `EngineError::StageNotDescendant { from_stage, target_stage }` si existe pero no pertenece al subárbol de `resolved_from`.
+    - Las etapas ajenas a esos caminos no se evalúan, evitando que un fallo de inventario en una rama no consultada aborte `compare`, `verify` o `reconstruct`. Si `target_stages` está vacío, devuelve únicamente el `StageTrace` de `resolved_from`.
 
 ## Estructura de módulos
 ```text
@@ -161,8 +168,8 @@ src/
 ├── phonology/       # Features, Pattern/Mutation, Segment, Inventory, Word
 ├── engine/          # Rule, Context (local y ZeroOrMore), Applier (3 modos), DialectTree, DerivationTrace, Errors
 ├── dsl/             # Lexer, parser recursive descent (`Program`, incl. `stage`), diagnósticos y maximal munch
-├── comparative/     # Distancia fonológica, alineamiento por pares/múltiple, correspondencias y verificación de protoformas (Hito 6)
-└── cli/             # Comandos `run`, `trace`, `compare`, `align`, `correspondences`, `verify`, `CliError` y exportación a texto / Markdown / JSON
+├── comparative/     # Distancia fonológica, alineamiento, correspondencias, verificación y reconstrucción automática de protoformas (Hitos 6–7)
+└── cli/             # Comandos `run`, `trace`, `compare`, `align`, `correspondences`, `verify`, `reconstruct`, `CliError` y exportación a texto / Markdown / JSON
 tests/
 ├── fixtures/        # Casos de prueba golden y tablas comparativas (TSV)
 ├── golden_mvp.rs    # Suite de integración contra fixtures
@@ -183,7 +190,7 @@ examples/            # Gramáticas históricas reales en DSL (Hito 5)
 - **Hito 4 (Completado)**: CLI con `clap` (`run`, `trace`, `compare`), `Word::to_compact` y exportación determinista a texto plano, Markdown y JSON (serializado a mano, sin `serde`).
 - **Hito 5 (Completado)**: Expresividad fonológica — restricciones y mutaciones de acento (`StressMatch`, `StressUpdate`, `LiteralStress`), variables de asimilación/disimilación $\alpha$, entornos múltiples (`|`) y elementos opcionales (`(X)`), más gramáticas históricas reales en `examples/` verificadas por integración.
 - **Hito 6 (Completado)**: Reconstrucción comparativa — módulo `src/comparative/` (`std`-only, aritmética entera exacta) con distancia fonológica sobre `FeatureBundle`, alineamiento determinista por pares y múltiple, extracción de tablas de correspondencias sonoras regulares y verificación de protoformas contra un `DialectTree`, más los subcomandos CLI `align`, `correspondences` y `verify`.
-- **Hito 7 (Planificado)**: Reconstrucción automática de protoformas — inferencia determinista de proto-segmentos por columna minimizando distancia entera sobre `FeatureBundle` (sin árbol o guiada por `DialectTree`), generación y ranking de hipótesis `*proto` validadas contra `verify_proto`, y subcomando CLI `reconstruct`.
+- **Hito 7 (En curso — especificado)**: Reconstrucción automática de protoformas — derivación parcial por ancestros (`DialectTree::derive_stages`), tope `MAX_RULE_VARIABLES` en reglas con variables $\alpha$, inferencia determinista de proto-segmentos por columna (centroide plano o parsimonia exacta de Sankoff sobre `DialectTree`), generación *beam* determinista, evaluación y refinamiento local guiado tolerante a `EngineError` por candidato (`src/comparative/reconstruct.rs`), subcomando CLI `reconstruct` (tabla TSV y formas posicionales) y mejoras de calidad CLI (#7–#12).
 - **Hito 8 (Planificado)**: Estructura silábica y fonología prosódica — silabificación determinista por sonoridad (*Maximal Onset*), fronteras silábicas `.` en contextos, consultas de peso silábico y reglas de asignación/desplazamiento de acento.
 
 ## Lenguaje DSL y tokenizador maximal munch (`src/dsl/`)
@@ -376,17 +383,18 @@ rule unstressed_syncope:
   V[-stressed] > ∅ / C (r) _ C V | V C _ C #
 ```
 
-## Reconstrucción comparativa (`src/comparative/`, Hito 6)
+## Reconstrucción comparativa (`src/comparative/`, Hitos 6–7)
 
 ### Principios y organización
 - Módulo público `src/comparative/` reexportado desde `src/lib.rs`, estrictamente `std`-only y determinista (`BTreeMap`, `BTreeSet`, `Vec`).
-- **Aritmética entera exacta**: toda distancia, costo de alineamiento y comparación de promedios en árboles guía opera con enteros sin signo (`u32`, `u64`, `u128`) y sumas saturantes donde corresponda, evitando por completo el punto flotante (`f32`/`f64`), el redondeo y `NaN`.
+- **Aritmética entera exacta**: toda distancia, costo de alineamiento, comparación de promedios en árboles guía, parsimonia de Sankoff y ranking de reconstrucción opera con enteros sin signo (`u32`, `u64`, `u128`) y sumas saturantes donde corresponda, evitando por completo el punto flotante (`f32`/`f64`), el redondeo y `NaN`.
 - Submódulos internos:
   - `error.rs`: `ComparativeError` (`Display` + `std::error::Error`).
   - `distance.rs`: `DistanceWeights`, `manner_distance`, `feature_distance`, `segment_distance`.
   - `align.rs`: `AlignedPair`, `PairwiseAlignment`, `CognateSet`, `MultiAlignment`, `align_pair`, `align_cognates`.
   - `correspondence.rs`: `WordPosition`, `SegmentContext`, `CorrespondenceConfig`, `CorrespondenceOccurrence`, `CorrespondenceEntry`, `CorrespondenceTable`, `extract_correspondences`.
   - `verify.rs`: `ProtoHypothesis`, `VerifyConfig`, `ReflexComparison`, `ProtoVerification`, `BatchVerification`, `verify_proto`, `verify_proto_batch`.
+  - `reconstruct.rs` (Hito 7): `ReconstructConfig`, `ColumnCandidate`, `ColumnReconstruction`, `ReconstructedCandidate`, `ProtoReconstruction`, `BatchReconstruction`, `reconstruct_parsimony`, `reconstruct_guided`, `reconstruct_batch_parsimony`, `reconstruct_batch_guided`.
 
 ### Distancia fonológica (`src/comparative/distance.rs`)
 - **`DistanceWeights` (`Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `Default`)**:
@@ -494,10 +502,85 @@ rule unstressed_syncope:
 - **`BatchVerification`**:
   - `pub results: Vec<ProtoVerification>`, `pub total_hypotheses: usize`, `pub matched_hypotheses: usize`, `pub total_reflexes: usize`, `pub matched_reflexes: usize`, `pub total_distance: u64`, más `all_matched(&self) -> bool`.
 - **`verify_proto` y `verify_proto_batch`**:
-  - Si `from_stage` es `None` o coincide con `tree.root_id()`, deriva mediante `tree.derive_tree(&hypothesis.proto, inventory)` (evaluando también eventuales reglas de la raíz, igual que `run` y `compare`).
-  - Si `from_stage` es `Some(stage_id)` con `stage_id != tree.root_id()`, valida que `stage_id` exista (`UnknownStage`) y deriva mediante `tree.derive_from_stage(&hypothesis.proto, stage_id, inventory)`.
-  - Para cada etapa en `hypothesis.attested`: si no existe en `tree`, devuelve `ComparativeError::UnknownStage`; si existe en `tree` pero no pertenece al subárbol de `from_stage`, devuelve `ComparativeError::StageNotDescendant { from_stage, target_stage }`.
-  - Cualquier fallo del motor al derivar la protoforma se envuelve en `ComparativeError::Engine { hypothesis_id, source }`.
+  - Valida que `resolved_from` (`from_stage` o `tree.root_id()`) y cada etapa de `hypothesis.attested` existan en `tree` (`UnknownStage`) y pertenezcan al subárbol de `resolved_from` (`StageNotDescendant`).
+  - Deriva mediante `tree.derive_stages(&hypothesis.proto, hypothesis.from_stage(), &target_stages, inventory)` (Hito 7), evaluando **únicamente** los ancestros necesarios de las etapas atestiguadas: si `from_stage` es `None` o coincide con `tree.root_id()`, aplica también eventuales reglas de la raíz; si `from_stage` es una etapa intermedia, trata `proto` como forma ya producida al finalizar `from_stage` sin re-aplicar sus reglas. Así, un fallo de inventario en una rama no atestiguada no aborta la verificación.
+  - Cualquier fallo del motor al derivar una etapa atestiguada (o alguno de sus ancestros) se envuelve en `ComparativeError::Engine { hypothesis_id, source }`, manteniendo intacta la semántica de error de `verify_proto` y `verify_proto_batch`.
+
+### Reconstrucción automática de protoformas (`src/comparative/reconstruct.rs`, Hito 7)
+- **Configuración (`ReconstructConfig`, `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `Default`)**:
+  ```rust
+  pub struct ReconstructConfig {
+      pub weights: DistanceWeights,          // por defecto: DistanceWeights::default()
+      pub top_candidates_per_column: usize,  // por defecto: 4 (>= 1)
+      pub beam_width: usize,                 // por defecto: 32 (>= 1)
+      pub max_results: usize,                // por defecto: 5 (>= 1)
+      pub allow_epenthesis: bool,            // por defecto: true
+      pub refine: bool,                      // por defecto: true (solo en modo guiado)
+      pub max_refinement_steps: usize,       // por defecto: 3
+      pub max_refinement_neighbors: usize,   // por defecto: 6 (>= 1 cuando refine == true)
+      pub ignore_stress: bool,               // por defecto: false (solo en modo guiado)
+  }
+  ```
+  - Validación de configuración: `top_candidates_per_column == 0`, `beam_width == 0`, `max_results == 0` o `(refine && max_refinement_neighbors == 0)` devuelven `ComparativeError::InvalidReconstructConfig(String)`. Un inventario sin segmentos devuelve `ComparativeError::EmptyInventory`.
+- **Estructuras de resultado**:
+  - `ColumnCandidate`: `{ pub segment: Option<Segment>, pub cost: u64, pub exact_matches: usize }` (`segment == None` representa ausencia en la protoforma / epéntesis posterior en hijas).
+  - `ColumnReconstruction`: `{ pub column_index: usize, pub reflexes: Vec<Option<Segment>>, pub candidates: Vec<ColumnCandidate> }` (`reflexes` en el mismo orden que `alignment.varieties()`; `candidates` contiene los mejores hasta `top_candidates_per_column` candidatos ordenados).
+  - `ReconstructedCandidate`: `{ pub proto: Word, pub parsimony_cost: u64, pub verification: Option<ProtoVerification>, pub refined: bool }`.
+  - `ProtoReconstruction`: `{ pub cognate_id: String, pub from_stage: Option<String>, pub alignment: MultiAlignment, pub columns: Vec<ColumnReconstruction>, pub candidates: Vec<ReconstructedCandidate>, pub discarded_candidates: usize }`, con método `best(&self) -> Option<&ReconstructedCandidate>`.
+  - `BatchReconstruction`: `{ pub results: Vec<ProtoReconstruction>, pub total_sets: usize, pub exact_matches: usize, pub total_distance: u64 }` (en modo guiado, `exact_matches` cuenta conjuntos cuyo `best()` cumple `verification.all_matched()` y `total_distance` suma `best().verification.total_distance`; en modo parsimonia sin árbol, `exact_matches == 0` y `total_distance` suma `best().parsimony_cost`).
+- **Inferencia determinista de acento por columna**:
+  - Para cada candidato `Some(seg)` de una columna, se cuentan las frecuencias de `Stress::Unstressed`, `Stress::Secondary` y `Stress::Primary` entre los segmentos presentes (`Some`) de esa columna.
+  - Si `!seg.bundle.syllabic` y ningún reflejo no silábico de la columna está acentuado, el segmento recibe `Stress::Unstressed`.
+  - En caso contrario, gana el `Stress` más frecuente entre los presentes; ante empate de frecuencia máxima prevalece `Unstressed` > `Secondary` > `Primary` (política conservadora que evita duplicar acentos primarios ante un desplazamiento prosódico entre 2 variedades).
+- **Costo entero por columna y orden de `ColumnCandidate`**:
+  - Sea $\Sigma$ el espacio de estados candidatos de columna: todos los segmentos del `Inventory` (en orden lexicográfico por símbolo, con el acento inferido de la columna) unidos a `{None}` cuando `config.allow_epenthesis == true`.
+  - **Sin árbol (`reconstruct_parsimony`) — centroide plano de rasgos**:
+    - Para `Some(s)`: $\sum_{r \in col} c(s, r)$ con `saturating_add` en `u64`, donde $c(s, \text{Some}(r)) = \text{segment\_distance}(s, r, w)$ y $c(s, \text{None}) = w.\text{gap\_penalty}$.
+    - Para `None`: $\sum_{r \in col, r = \text{Some}(\_)} w.\text{gap\_penalty}$.
+  - **Con `DialectTree` (`reconstruct_guided`) — parsimonia exacta de Sankoff en `u64`**:
+    - Se restringe `tree` al subárbol enraizado en `resolved_from` formado por los ancestros de las variedades presentes en `set.forms()` (validando previamente `UnknownStage` y `StageNotDescendant`).
+    - Sea $\Sigma_{\text{all}} = \text{Inventory} \cup \{\text{None}\}$ el espacio completo de estados de la DP (incluyendo siempre `None` para modelar elisiones en ramas descendientes, incluso si `config.allow_epenthesis == false`). Costo simétrico de transición $C(x, y)$ entre estados $x, y \in \Sigma_{\text{all}}$: $C(\text{Some}(a), \text{Some}(b)) = \text{feature\_distance}(a, b, w)$, $C(\text{Some}(\_), \text{None}) = C(\text{None}, \text{Some}(\_)) = w.\text{gap\_penalty}$, $C(\text{None}, \text{None}) = 0$.
+    - Recorrido *bottom-up* en postorden determinista:
+      - En un nodo hoja atestiguado $u$ con reflejo $r_u$: $S[u][x] = 0$ si $x = r_u$ (comparando símbolo/ausencia) y $\infty$ (`u64::MAX`) en otro caso.
+      - En un nodo interno $u$ con hijos activos $v_1, \dots, v_m$:
+        $$S[u][x] = \text{attested\_cost}(u, x) + \sum_{k=1}^{m} \min_{y \in \Sigma_{\text{all}}} \bigl( C(x, y) + S[v_k][y] \bigr)$$
+        con suma saturante en `u64` tratando `u64::MAX` como $\infty$ (si $u$ también está atestiguado directamente con reflejo $r_u$, $\text{attested\_cost}(u, x) = C(x, r_u)$; si no, `0`).
+    - El costo de cada candidato $x \in \Sigma$ en la columna es $S[\text{resolved\_from}][x]$ (si `config.allow_epenthesis == false`, `None` no se propone en `resolved_from`, aunque sigue permitido en nodos descendientes; cuando todas las variedades cuelgan directamente de `resolved_from`, el costo coincide exactamente con el centroide plano; con subgrupos anidados evita que una rama con más hojas sobre-pese el voto).
+  - **Orden canónico de `ColumnCandidate`**:
+    1. `cost` ascendente (`u64`).
+    2. `exact_matches` descendente (`usize`: cantidad de variedades con el mismo símbolo, o hueco si `None`).
+    3. `segment.is_some()` antes que `None`.
+    4. Símbolo lexicográfico ascendente (`symbol`).
+    Se conservan los primeros `top_candidates_per_column` candidatos por columna.
+- **Generación *beam* determinista de hipótesis**:
+  - Inicia con una única secuencia parcial vacía de costo `0`.
+  - Por cada columna `0..alignment.len()`, expande cada estado del *beam* con cada candidato de la columna (añadiendo `seg` si es `Some`, o manteniendo el prefijo si es `None`, acumulando `cost` con `saturating_add`), deduplica palabras idénticas conservando el menor costo acumulado (`BTreeMap<Word, u64>`), ordena por `(cost asc, word.len() asc, word.to_spaced() asc)` y trunca a `config.beam_width`.
+- **Evaluación y refinamiento local guiado por `DialectTree` (`reconstruct_guided`)**:
+  - Construye un `ProtoHypothesis` por cada candidato del *beam* y lo evalúa con `verify_proto` (usando `from_stage`, `config.weights` y `config.ignore_stress`). Si `verify_proto` devuelve `Err(ComparativeError::Engine { .. })`, el candidato se descarta incrementando `discarded_candidates` sin abortar el resto.
+  - **Refinamiento local acotado** (cuando `config.refine == true`, `config.max_refinement_steps > 0` y el mejor candidato evaluado todavía tiene `total_distance > 0`):
+    - Ejecuta hasta `config.max_refinement_steps` rondas de descenso determinista sobre el mejor candidato actual `best`, llevando un `BTreeSet<Word>` de protoformas ya evaluadas para no repetir derivaciones.
+    - En cada ronda genera vecinos a 1 edición de `best.proto`:
+      1. **Sustitución**: para cada posición `i`, sustituye `best.proto[i]` por cada uno de los `config.max_refinement_neighbors` segmentos distintos más cercanos del `Inventory` según `(feature_distance asc, symbol asc)`, preservando el `stress` original.
+      2. **Borrado** (si `config.allow_epenthesis && best.proto.len() > 1`): elimina el segmento en la posición `i` (permite recuperar casos con diptongación o prótesis compartida en todas las hijas, p. ej. `*pˈetra` a partir de `pjˈɛrə / pjˈɛtra / pjˈedra`).
+      3. **Ajuste de acento** (si `!config.ignore_stress`): para cada posición silábica `i`, prueba alternar entre `Stress::Primary` y `Stress::Unstressed`, y además mover un `Stress::Primary` existente hacia la posición `i` (recupera desplazamientos prosódicos).
+    - Cada vecino nuevo se evalúa con `verify_proto` (tolerando y contando `EngineError` en `discarded_candidates`); su `parsimony_cost` se calcula deterministamente como $\sum_{w \in \text{attested}} \text{align\_pair}(\text{proto}, w, w_{\text{eff}}).\text{cost}()$ y se marca con `refined = true`.
+    - Si algún vecino mejora estrictamente al mejor candidato según el orden de ranking, reemplaza a `best` y continúa la siguiente ronda; si ninguno mejora (o se alcanza `total_distance == 0`), detiene el refinamiento.
+- **Ranking final determinista** (se devuelven hasta `config.max_results` candidatos):
+  - En **`reconstruct_guided`**:
+    1. `verification.total_distance` ascendente (`u64`).
+    2. `verification.matched_count` descendente (`usize`).
+    3. `parsimony_cost` ascendente (`u64`).
+    4. `proto.len()` ascendente (`usize`, navaja de Ockham frente a segmentos gratuitos borrados por una ley como `h > ∅`).
+    5. `proto.to_spaced()` ascendente.
+  - En **`reconstruct_parsimony`**:
+    1. `parsimony_cost` ascendente (`u64`).
+    2. `proto.len()` ascendente (`usize`).
+    3. `proto.to_spaced()` ascendente.
+- **Funciones públicas**:
+  - `reconstruct_parsimony(set: &CognateSet, inventory: &Inventory, config: &ReconstructConfig) -> Result<ProtoReconstruction, ComparativeError>`
+  - `reconstruct_guided(set: &CognateSet, tree: &DialectTree, inventory: &Inventory, from_stage: Option<&str>, config: &ReconstructConfig) -> Result<ProtoReconstruction, ComparativeError>`
+  - `reconstruct_batch_parsimony(sets: &[CognateSet], inventory: &Inventory, config: &ReconstructConfig) -> Result<BatchReconstruction, ComparativeError>`
+  - `reconstruct_batch_guided(sets: &[CognateSet], tree: &DialectTree, inventory: &Inventory, from_stage: Option<&str>, config: &ReconstructConfig) -> Result<BatchReconstruction, ComparativeError>`
 
 ### Errores (`ComparativeError`)
 Implementa `Display` y `std::error::Error` (exponiendo `source()` para `Engine`):
@@ -512,6 +595,8 @@ Implementa `Display` y `std::error::Error` (exponiendo `source()` para `Engine`)
 - `UnknownStage { stage_id: String }`: `from_stage` o etapa atestiguada inexistente en el `DialectTree`.
 - `StageNotDescendant { from_stage: String, target_stage: String }`: etapa atestiguada fuera del subárbol de `from_stage`.
 - `Engine { hypothesis_id: String, source: EngineError }`: fallo al derivar la protoforma en el árbol.
+- `EmptyInventory` (Hito 7): reconstrucción invocada con un `Inventory` sin segmentos.
+- `InvalidReconstructConfig(String)` (Hito 7): parámetro de `ReconstructConfig` fuera de rango (p. ej. `0` en `top_candidates_per_column`, `beam_width`, `max_results`, o `max_refinement_neighbors` con `refine == true`).
 
 ## Interfaz CLI y formatos de exportación (`src/cli/`)
 
@@ -531,7 +616,7 @@ Implementa `Display` y `std::error::Error` (exponiendo `source()` para `Engine`)
 #### Opciones y entradas comunes (`run`, `trace`, `compare`)
 - `<RULES>`: ruta al archivo DSL en UTF-8 NFC (o `-` para leer el archivo DSL desde `stdin`). Debe declarar al menos un `segment`; si el inventario resultante está vacío, devuelve `CliError::EmptyInventory`.
 - `[WORDS]...`: palabras posicionales a derivar.
-- `-w, --words <PATH>`: archivo de texto UTF-8 con una palabra por línea (se elimina un eventual BOM UTF-8 `U+FEFF` inicial, se recortan espacios iniciales/finales y se ignoran líneas vacías y comentarios que comienzan con `//` o `#` tras recortar espacios). Es mutuamente excluyente con `[WORDS]...` (`clap` `conflicts_with`).
+- `-w, --words <PATH>`: archivo de texto UTF-8 con una palabra por línea (o `-` para leer desde `stdin`, en cuyo caso devuelve `CliError::StdinConflict` si `<RULES>` también es `-`; se elimina un eventual BOM UTF-8 `U+FEFF` inicial, se recortan espacios iniciales/finales y se ignoran líneas vacías y comentarios que comienzan con `//` o `#` tras recortar espacios). Es mutuamente excluyente con `[WORDS]...` (`clap` `conflicts_with`).
 - **Entrada por `stdin`**: si no se pasan ni `[WORDS]...` ni `--words`, la CLI lee las palabras desde `stdin` aplicando las mismas reglas de filtrado por línea (salvo que `<RULES>` sea `-`, en cuyo caso devuelve `CliError::StdinConflict`).
 - `--spaced`: parsea cada palabra con `Word::from_spaced` y formatea todas las palabras de salida (`input`, `output`, `before`, `after`, `outcomes`) con `Word::to_spaced`. Sin `--spaced`, parsea con `tokenize_word` y formatea con `Word::to_compact`.
 - `-f, --format <text|markdown|json>` (por defecto: `text`): formato de exportación.
@@ -550,9 +635,9 @@ Implementa `Display` y `std::error::Error` (exponiendo `source()` para `Engine`)
 - Exige que `<RULES>` defina bloques `stage` (`CliError::CompareRequiresDialectTree` si solo hay reglas planas).
 - `--stages` acepta nombres separados por comas y puede repetirse (`--stages attic,ionic` o `--stages attic --stages ionic`). Rechaza duplicados con `CliError::DuplicateStageSelection(String)` y etapas inexistentes en el árbol (incluido un identificador vacío como `--stages ""`) con `CliError::UnknownStage(String)`.
 - Si se omite `--stages`, selecciona todas las etapas hoja del árbol (`TreeDerivation::leaf_outcomes()`) en orden lexicográfico determinista por `stage_id`.
-- Evalúa cada palabra una única vez con `DialectTree::derive_tree` y proyecta los resultados en el orden exacto de las etapas seleccionadas.
+- Evalúa cada palabra una única vez con `DialectTree::derive_stages` sobre las etapas seleccionadas (derivando únicamente los ancestros necesarios, sin ejecutar ramas no consultadas) y proyecta los resultados en el orden exacto de las etapas seleccionadas.
 
-#### Formato TSV para tablas comparativas (`align --cognates`, `correspondences`, `verify`, Hito 6)
+#### Formato TSV para tablas comparativas (`align --cognates`, `correspondences`, `verify`, `reconstruct --cognates`, Hitos 6–7)
 - Archivo UTF-8 NFC (elimina un eventual BOM UTF-8 `U+FEFF` inicial).
 - Ignora líneas vacías (o solo espacios) y comentarios que comienzan con `//` o `#` tras recortar espacios iniciales.
 - La primera línea no comentada es la cabecera separada por tabulaciones (`\t`), recortando espacios laterales de cada celda (`trim()`). Rechaza nombres de columna vacíos o duplicados con `CliError::InvalidTable`.
@@ -565,7 +650,7 @@ Implementa `Display` y `std::error::Error` (exponiendo `source()` para `Engine`)
 #### `phonengine align <RULES> [--cognates <PATH> | FORMS...] [--spaced] [-f <FORMAT>] [-o <PATH>]` (Hito 6)
 - Usa el inventario de `<RULES>` (debe declarar al menos un `segment`; puede ser `-` para `stdin`).
 - Acepta dos modos mutuamente excluyentes:
-  - **Posicional (`FORMS...`)**: 2 o más formas (`CliError::InsufficientAlignForms` si hay menos de 2), agrupadas en un `CognateSet` con `id` fijo `"alignment"`. Admite pares `VARIETY=WORD` (rechazando variedades vacías o duplicadas con `CliError::InvalidAlignInput` / `CliError::DuplicateVariety`) o palabras sin prefijo `=` (a las que asigna etiquetas `w1`, `w2`, ...); no se permite mezclar ambos estilos en la misma invocación y se rechazan formas vacías o `-` (`""`, `"-"`, `VARIETY=`, `VARIETY=-`) con `CliError::InvalidAlignInput`.
+  - **Posicional (`FORMS...`)**: 2 o más formas (`CliError::InsufficientAlignForms` si hay menos de 2), agrupadas en un `CognateSet` con `id` fijo `"alignment"`. Admite pares `VARIETY=WORD` (rechazando variedades vacías o duplicadas con `CliError::InvalidAlignInput` / `CliError::DuplicateVariety`) o palabras sin prefijo `=` (a las que asigna etiquetas `w1`, `w2`, ... con relleno de ceros según la cantidad total —p. ej. `w01`..`w10` cuando hay 10 o más formas— para preservar el orden lexicográfico en `BTreeMap`); no se permite mezclar ambos estilos en la misma invocación y se rechazan formas vacías o `-` (`""`, `"-"`, `VARIETY=`, `VARIETY=-`) con `CliError::InvalidAlignInput`.
   - **Tabla TSV (`-c, --cognates <PATH>`)** o **`stdin`** (si no se pasan `FORMS...` ni `--cognates` y `<RULES>` no es `-`; de lo contrario `CliError::StdinConflict`).
 - En la salida de `align` y en los alineamientos de `verify`, cada celda alineada se formatea como su símbolo precedido de `stress.ipa_marker()` cuando está acentuada (`ˈe`, `ˌo`), o `-` (en `text`/`markdown`) / `null` (en `json`) para huecos.
 
@@ -582,9 +667,26 @@ Implementa `Display` y `std::error::Error` (exponiendo `source()` para `Engine`)
 - `--ignore-stress`: ignora diferencias de acento al determinar `exact_match`.
 - `--check`: tras emitir el informe completo en el formato solicitado, sale con código `1` si alguna hipótesis presentó desajustes (`!batch.all_matched()`); sin `--check`, devuelve `0`.
 
+#### `phonengine reconstruct <RULES> [--cognates <PATH> | FORMS...] [--from-stage <STAGE_ID>] [--top <N>] [--no-rules] [--no-refine] [--ignore-stress] [--spaced] [-f <FORMAT>] [-o <PATH>]` (Hito 7)
+- Usa `<RULES>` (archivo DSL o `-` para `stdin`; exige al menos un `segment`).
+- **Selección de modo**:
+  - Si `<RULES>` define un `DialectTree` (bloques `stage`) y no se pasa `--no-rules`, corre en modo **guiado** (`reconstruct_batch_guided`).
+  - Si `<RULES>` define reglas planas de nivel superior o se pasa `--no-rules`, corre en modo **parsimonia** (`reconstruct_batch_parsimony`) usando únicamente el inventario.
+- **Modos de entrada** (mutuamente excluyentes, simétricos a `align`):
+  - **Posicional (`FORMS...`)**: 2 o más formas (`CliError::InsufficientReconstructForms` si hay menos de 2), agrupadas en un `CognateSet` con `id` fijo `"reconstruction"`. En modo guiado exige pares `STAGE=WORD` (`CliError::InvalidReconstructInput` si se pasan formas sin etiquetar, sugiriendo usar `STAGE=WORD` o `--no-rules`); en modo parsimonia admite tanto `VARIETY=WORD` como palabras sin etiquetar (`w1`.. / `w01`.. con relleno de ceros). Rechaza mezcla de estilos, variedades vacías o duplicadas (`CliError::DuplicateVariety`) y formas vacías o `-` (`CliError::InvalidReconstructInput`).
+  - **Tabla TSV (`-c, --cognates <PATH>`)** o **`stdin`** (si no se pasan `FORMS...` ni `--cognates` y `<RULES>` no es `-`; de lo contrario `CliError::StdinConflict`). Usa el mismo formato de tabla de cognados que `align --cognates` y `correspondences`.
+- **Opciones**:
+  - `--from-stage <STAGE_ID>`: etapa ancestral a reconstruir (por defecto la raíz del árbol en modo guiado). Si se pasa con `--no-rules` o sobre un archivo sin bloques `stage`, devuelve `CliError::ReconstructFromStageRequiresGuided`.
+  - `--top <N>` (por defecto `5`): máximo de candidatos devueltos por conjunto (`0` devuelve `CliError::InvalidReconstructInput`).
+  - `--no-rules`: fuerza reconstrucción por parsimonia ignorando el `DialectTree`.
+  - `--no-refine`: desactiva el refinamiento local determinista en modo guiado (`ReconstructConfig::refine = false`).
+  - `--ignore-stress`: ignora diferencias de acento al verificar y rankear candidatos en modo guiado.
+  - `--spaced`, `-f <FORMAT>`, `-o <PATH>`: idénticos al resto de subcomandos.
+
 ### Formatos de salida (`text`, `markdown`, `json`)
 
 #### 1. `text`
+En todas las tablas alineadas de texto (`compare`, `align`, `correspondences`), el ancho visual de cada celda se mide descontando marcas combinantes Unicode de ancho cero (`U+0300..=U+036F`, `U+1AB0..=U+1AFF`, `U+1DC0..=U+1DFF`, `U+20D0..=U+20FF`, `U+FE20..=U+FE2F`, como `n̥` o `r̥`) para mantener las columnas alineadas en terminal.
 - **`run`**: una línea por palabra `<input> -> <output>` (si no hay palabras, salida vacía).
 - **`trace` (reglas planas)**: para cada palabra (separadas por una línea en blanco si hay más de una):
   ```text
@@ -602,7 +704,10 @@ Implementa `Display` y `std::error::Error` (exponiendo `source()` para `Engine`)
 - **`compare`**: tabla de texto alineada por columnas con cabecera `Input` seguida de cada `<stage_id>` seleccionado y un separador de guiones ajustado al ancho de cada columna (mínimo 3 guiones `---`), sin espacios finales sobrantes por línea aunque la última celda esté vacía (o salida vacía si no hay palabras).
 - **`align`** (Hito 6): por cada conjunto de cognados (separados por una línea en blanco), encabezado `<id> (cost: <cost>)` seguido de una fila por variedad con columnas alineadas y `-` para huecos.
 - **`correspondences`** (Hito 6): tabla alineada por columnas con cabecera `<var_1>  <var_2>  ...  Count  Regular  Cognates` (huecos como `-`, `Regular` como `yes`/`no`, lista ordenada y deduplicada de IDs de cognados separados por coma).
-- **`verify`** (Hito 6): por cada hipótesis, línea `[OK]` o `[MISMATCH]` con `<id>: *<proto> (from: <from_stage>, <matched>/<total>, distance: <d>)`, seguida de cada etapa atestiguada (`  <stage>: <predicted> == <attested> [ok]` o `  <stage>: predicted <predicted> != attested <attested> (distance: <d>)` con las dos filas alineadas debajo cuando no coinciden), y al final la línea resumen `Summary: <m>/<n> hypotheses matched, <mr>/<tr> reflexes matched, total distance: <d>`.
+- **`verify`** (Hito 6, mejorado en Hito 7): por cada hipótesis, línea `[OK]` o `[MISMATCH]` con `<id>: *<proto> (from: <from_stage>, <matched>/<total>, distance: <d>)`, seguida de cada etapa atestiguada (`  <stage>: <predicted> == <attested> [ok]`, `  <stage>: predicted <predicted> != attested <attested> (stress mismatch, distance: <d>)` cuando `!exact_match && segmental_match`, o `  <stage>: predicted <predicted> != attested <attested> (distance: <d>)` en otro caso, con las dos filas alineadas debajo cuando no coinciden), y al final la línea resumen `Summary: <m>/<n> hypotheses matched, <mr>/<tr> reflexes matched, total distance: <d>`.
+- **`reconstruct`** (Hito 7): por cada conjunto de cognados (separados por una línea en blanco):
+  - En modo guiado: cabecera `<id> (mode: guided, from: <from_stage>, alignment cost: <cost>)` seguida de cada candidato numerado `  <rank>. *<proto> (distance: <d>, matched: <m>/<t>, parsimony: <p>[, refined])` (o `  (no valid candidates)` si todos fallaron al derivar) y, si `discarded_candidates > 0`, `  (discarded <n> candidates due to derivation errors)`. Cierra con `Summary: <m>/<n> exact matches, total distance: <d>`.
+  - En modo parsimonia: cabecera `<id> (mode: parsimony, alignment cost: <cost>)` seguida de `  <rank>. *<proto> (parsimony: <p>)`. Cierra con `Summary: <n> cognate sets reconstructed, total parsimony cost: <p>`.
 
 #### 2. `markdown`
 Las celdas de tabla escapan `|` como `\|`.
@@ -616,7 +721,8 @@ Las celdas de tabla escapan `|` como `\|`.
 - **`compare`**: tabla GFM `| Input | <stage_1> | <stage_2> | ... |` con una fila por palabra.
 - **`align`** (Hito 6): por cada conjunto de cognados, encabezado `## <id> (cost: <cost>)` y tabla GFM `| Variety | 1 | 2 | ... |` con `-` para huecos.
 - **`correspondences`** (Hito 6): tabla GFM `| <var_1> | <var_2> | ... | Count | Regular | Cognates |`.
-- **`verify`** (Hito 6): por cada hipótesis, encabezado `## <id> — *<proto> (from: <from_stage>)` y tabla GFM `| Stage | Predicted | Attested | Match | Distance |`, cerrando con una sección `## Summary` y tabla de totales.
+- **`verify`** (Hito 6, mejorado en Hito 7): por cada hipótesis, encabezado `## <id> — *<proto> (from: <from_stage>)` y tabla GFM `| Stage | Predicted | Attested | Match | Distance |` (donde `Match` muestra `ok`, `stress mismatch` cuando `!exact_match && segmental_match`, o `mismatch`), cerrando con una sección `## Summary` y tabla de totales.
+- **`reconstruct`** (Hito 7): por cada conjunto de cognados, encabezado `## <id> (mode: <mode>[, from: <from_stage>], alignment cost: <cost>)` y tabla GFM `| Rank | Proto | Distance | Matched | Parsimony | Refined |` en modo guiado (o `| Rank | Proto | Parsimony |` en modo parsimonia; si no hubo candidatos válidos, `_No valid candidates._`), cerrando con `## Summary` y tabla de totales.
 
 #### 3. `json`
 JSON válido conforme a RFC 8259 generado a mano de forma determinista (indentación de 2 espacios, salto de línea final `\n` y escape completo de caracteres de control, comillas `\"` y barras `\\`). El orden de claves de cada objeto es fijo:
@@ -782,9 +888,55 @@ JSON válido conforme a RFC 8259 generado a mano de forma determinista (indentac
     ]
   }
   ```
+- **`reconstruct`** (Hito 7):
+  ```json
+  {
+    "command": "reconstruct",
+    "mode": "guided",
+    "from_stage": "classical_latin",
+    "ignore_stress": false,
+    "summary": {
+      "total_sets": 1,
+      "exact_matches": 1,
+      "total_distance": 0
+    },
+    "results": [
+      {
+        "id": "life",
+        "from_stage": "classical_latin",
+        "alignment_cost": 30,
+        "discarded_candidates": 0,
+        "candidates": [
+          {
+            "rank": 1,
+            "proto": "vˈiːta",
+            "parsimony_cost": 19,
+            "refined": false,
+            "verification": {
+              "all_matched": true,
+              "matched_count": 3,
+              "total_count": 3,
+              "total_distance": 0,
+              "comparisons": {
+                "french": {
+                  "predicted": "vˈiə",
+                  "attested": "vˈiə",
+                  "exact_match": true,
+                  "segmental_match": true,
+                  "distance": 0
+                }
+              }
+            }
+          }
+        ]
+      }
+    ]
+  }
+  ```
+  (En modo `"parsimony"`, `"from_stage"` y `"verification"` son `null`, y `"summary.exact_matches"` es `0` mientras `"summary.total_distance"` contiene la suma de `parsimony_cost` del mejor candidato de cada conjunto.)
 
 ### Errores (`CliError`) y códigos de salida
-- **`0`**: ejecución exitosa (incluye el caso válido de 0 palabras de entrada y `verify` sin `--check` cuando el informe se genera correctamente).
+- **`0`**: ejecución exitosa (incluye el caso válido de 0 palabras de entrada, `verify` sin `--check` cuando el informe se genera correctamente y `ErrorKind::BrokenPipe` al escribir en `stdout`, que finaliza silenciosamente sin mensaje de error).
 - **`2`**: error de sintaxis o conflicto de argumentos de línea de comandos (manejado por `clap`).
 - **`1`**: error de ejecución (`CliError`), impreso en `stderr` con el prefijo `error: <mensaje>`, o bien `verify --check` cuando al menos una hipótesis presentó desajustes (en este último caso escribe el informe completo sin imprimir `error: ...` en `stderr`):
   - `Io { path: String, source: std::io::Error }`: fallo de lectura/escritura indicando la ruta del archivo o `"stdin"`/`"stdout"`.
@@ -797,11 +949,14 @@ JSON válido conforme a RFC 8259 generado a mano de forma determinista (indentac
   - `UnexpectedStage(String)`: se pasó `--stage` en `run`/`trace` sobre un archivo de reglas planas.
   - `CompareRequiresDialectTree`: `compare` se invocó sobre un archivo sin bloques `stage`.
   - `VerifyRequiresDialectTree` (Hito 6): `verify` se invocó sobre un archivo sin bloques `stage`.
+  - `ReconstructFromStageRequiresGuided` (Hito 7): `--from-stage` en `reconstruct` se combinó con `--no-rules` o con un archivo sin bloques `stage`.
   - `DuplicateStageSelection(String)`: etapa repetida en `--stages`.
   - `UnknownStage(String)`: etapa solicitada en `--stage`, `--stages` o `--from-stage` inexistente en el árbol.
   - `StdinConflict`: `<RULES>` es `-` y la entrada de palabras/cognados/hipótesis también requiere `stdin`.
-  - `Comparative(ComparativeError)` (Hito 6): error de validación o evaluación en `src/comparative/`.
+  - `Comparative(ComparativeError)` (Hitos 6–7): error de validación o evaluación en `src/comparative/`.
   - `InvalidTable { path: String, line: usize, message: String }` (Hito 6): cabecera o fila inválida en una tabla TSV de cognados o hipótesis.
   - `InvalidAlignInput(String)` (Hito 6): mezcla de formas etiquetadas (`VARIETY=WORD`) y sin etiquetar, variedad vacía o forma vacía / `-` en `align`.
   - `InsufficientAlignForms` (Hito 6): menos de 2 formas pasadas posicionalmente a `align`.
-  - `DuplicateVariety(String)` (Hito 6): nombre de variedad repetido en las formas posicionales de `align`.
+  - `InvalidReconstructInput(String)` (Hito 7): formas posicionales inválidas en `reconstruct` (mezcla de estilos, formas sin etiquetar en modo guiado, variedad o forma vacía / `-`) o `--top 0`.
+  - `InsufficientReconstructForms` (Hito 7): menos de 2 formas pasadas posicionalmente a `reconstruct`.
+  - `DuplicateVariety(String)` (Hitos 6–7): nombre de variedad repetido en las formas posicionales de `align` o `reconstruct`.

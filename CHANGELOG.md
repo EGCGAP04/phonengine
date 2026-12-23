@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Milestone 7 specification in `SPEC.md` defining automated proto-form reconstruction (`src/comparative/reconstruct.rs` with flat-centroid and exact integer Sankoff phylogenetic parsimony, deterministic stress voting, bounded beam candidate generation, `DialectTree`-guided verification and bounded 1-edit local refinement tolerant of per-candidate `EngineError`s, and `ComparativeError` extensions), partial ancestor-only derivation (`DialectTree::derive_stages`, `EngineError::StageNotDescendant`), the `MAX_RULE_VARIABLES` cap (`RuleError::TooManyVariables`), the `reconstruct` CLI subcommand (supporting both TSV tables and positional forms with `text`/`markdown`/`json` export), and deferred CLI quality-of-life improvements (#7–#12).
+
 ## [0.3.0] - 2026-12-23
 
 Third release of PhonEngine covering Milestone 6 (`M6: Comparative reconstruction`): exact integer phonological distance over `FeatureBundle`, deterministic pairwise and progressive multiple cognate alignment, regular sound-correspondence tables, proto-form verification against a `DialectTree`, and the `align`, `correspondences`, and `verify` CLI subcommands.
