@@ -391,45 +391,7 @@ impl DialectTree {
         initial: &Word,
         inventory: &Inventory,
     ) -> Result<TreeDerivation, EngineError> {
-        let mut stages = BTreeMap::new();
-        let mut ancestry_paths = BTreeMap::new();
-
-        // Iterative deterministic DFS starting from root, passing parent output & lineage path.
-        let mut stack = vec![(self.root_id.clone(), initial.clone(), Vec::new())];
-        while let Some((stage_id, stage_input, mut path)) = stack.pop() {
-            let Some(node) = self.nodes.get(&stage_id) else {
-                return Err(EngineError::UnknownStage(stage_id));
-            };
-            let trace = derive(&stage_input, &node.rules, inventory)
-                .map_err(|err| stage_failed(&stage_id, err))?;
-            let stage_output = trace.final_word().clone();
-            path.push(stage_id.clone());
-
-            stages.insert(
-                stage_id.clone(),
-                StageTrace {
-                    stage_id: node.id.clone(),
-                    stage_name: node.name.clone(),
-                    trace,
-                },
-            );
-            ancestry_paths.insert(stage_id.clone(), path.clone());
-
-            if let Some(child_ids) = self.children.get(&stage_id) {
-                for child_id in child_ids.iter().rev() {
-                    stack.push((child_id.clone(), stage_output.clone(), path.clone()));
-                }
-            }
-        }
-
-        let leaves = self.leaves().into_iter().map(str::to_owned).collect();
-        Ok(TreeDerivation {
-            root_id: self.root_id.clone(),
-            initial: initial.clone(),
-            stages,
-            ancestry_paths,
-            leaves,
-        })
+        self.derive_subset(initial, &self.root_id, true, None, inventory)
     }
 
     /// Derives `word_at_stage` across the subtree rooted at `start_stage`, treating `word_at_stage`
@@ -446,6 +408,72 @@ impl DialectTree {
         start_stage: &str,
         inventory: &Inventory,
     ) -> Result<TreeDerivation, EngineError> {
+        self.derive_subset(word_at_stage, start_stage, false, None, inventory)
+    }
+
+    /// Derives `initial` across only the union of chronological paths from `from_stage` (defaults
+    /// to [`root_id`](Self::root_id)) down to each stage in `target_stages`.
+    ///
+    /// When `from_stage` is `None` or equals [`root_id`](Self::root_id), the root stage's rules
+    /// are applied (matching [`derive_tree`](Self::derive_tree)). For any non-root `from_stage`,
+    /// `initial` is treated as already produced at `from_stage` and rules run only on strict
+    /// descendants (matching [`derive_from_stage`](Self::derive_from_stage)). Unrequested branches
+    /// are not evaluated.
+    ///
+    /// # Errors
+    ///
+    /// - [`EngineError::UnknownStage`] if `from_stage` or any target stage does not exist.
+    /// - [`EngineError::StageNotDescendant`] if a target stage exists in the tree but is not in
+    ///   the subtree rooted at `from_stage`.
+    /// - [`EngineError::StageFailed`] wrapping the first error emitted while applying rules on an
+    ///   evaluated stage.
+    pub fn derive_stages(
+        &self,
+        initial: &Word,
+        from_stage: Option<&str>,
+        target_stages: &[&str],
+        inventory: &Inventory,
+    ) -> Result<TreeDerivation, EngineError> {
+        let resolved_from = from_stage.unwrap_or(&self.root_id);
+        let Some((resolved_key, _)) = self.nodes.get_key_value(resolved_from) else {
+            return Err(EngineError::UnknownStage(resolved_from.to_owned()));
+        };
+        let resolved_from = resolved_key.as_str();
+
+        let mut allowed = BTreeSet::new();
+        allowed.insert(resolved_from);
+
+        for &target in target_stages {
+            let Some(ancestry) = self.ancestry(target) else {
+                return Err(EngineError::UnknownStage(target.to_owned()));
+            };
+            let Some(start_pos) = ancestry.iter().position(|&id| id == resolved_from) else {
+                return Err(EngineError::StageNotDescendant {
+                    from_stage: resolved_from.to_owned(),
+                    target_stage: target.to_owned(),
+                });
+            };
+            allowed.extend(ancestry[start_pos..].iter().copied());
+        }
+
+        let apply_start_rules = resolved_from == self.root_id;
+        self.derive_subset(
+            initial,
+            resolved_from,
+            apply_start_rules,
+            Some(&allowed),
+            inventory,
+        )
+    }
+
+    fn derive_subset(
+        &self,
+        initial: &Word,
+        start_stage: &str,
+        apply_start_rules: bool,
+        allowed: Option<&BTreeSet<&str>>,
+        inventory: &Inventory,
+    ) -> Result<TreeDerivation, EngineError> {
         let Some(start_node) = self.nodes.get(start_stage) else {
             return Err(EngineError::UnknownStage(start_stage.to_owned()));
         };
@@ -453,6 +481,14 @@ impl DialectTree {
         let mut stages = BTreeMap::new();
         let mut ancestry_paths = BTreeMap::new();
         let start_id = start_node.id.clone();
+
+        let start_trace = if apply_start_rules {
+            derive(initial, &start_node.rules, inventory)
+                .map_err(|err| stage_failed(&start_id, err))?
+        } else {
+            DerivationTrace::new(initial.clone(), Vec::new(), initial.clone())
+        };
+        let start_output = start_trace.final_word().clone();
         let start_path = vec![start_id.clone()];
 
         stages.insert(
@@ -460,11 +496,7 @@ impl DialectTree {
             StageTrace {
                 stage_id: start_node.id.clone(),
                 stage_name: start_node.name.clone(),
-                trace: DerivationTrace::new(
-                    word_at_stage.clone(),
-                    Vec::new(),
-                    word_at_stage.clone(),
-                ),
+                trace: start_trace,
             },
         );
         ancestry_paths.insert(start_id.clone(), start_path.clone());
@@ -472,7 +504,9 @@ impl DialectTree {
         let mut stack = Vec::new();
         if let Some(child_ids) = self.children.get(&start_id) {
             for child_id in child_ids.iter().rev() {
-                stack.push((child_id.clone(), word_at_stage.clone(), start_path.clone()));
+                if allowed.is_none_or(|set| set.contains(child_id.as_str())) {
+                    stack.push((child_id.clone(), start_output.clone(), start_path.clone()));
+                }
             }
         }
 
@@ -497,7 +531,9 @@ impl DialectTree {
 
             if let Some(child_ids) = self.children.get(&stage_id) {
                 for child_id in child_ids.iter().rev() {
-                    stack.push((child_id.clone(), stage_output.clone(), path.clone()));
+                    if allowed.is_none_or(|set| set.contains(child_id.as_str())) {
+                        stack.push((child_id.clone(), stage_output.clone(), path.clone()));
+                    }
                 }
             }
         }
@@ -510,7 +546,7 @@ impl DialectTree {
 
         Ok(TreeDerivation {
             root_id: start_id,
-            initial: word_at_stage.clone(),
+            initial: initial.clone(),
             stages,
             ancestry_paths,
             leaves,
@@ -935,6 +971,89 @@ mod tests {
         // Unknown start stage returns UnknownStage.
         assert_eq!(
             tree.derive_from_stage(&word, "missing", &inv),
+            Err(EngineError::UnknownStage("missing".to_owned()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn derive_stages_skips_unrequested_branches_and_validates_descendants()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let inv = greek_inventory()?;
+        let broken_rule = Rule::new(
+            "bad_sym",
+            "a > o (o missing from inventory)",
+            vec![Pattern::Literal("a".to_owned())],
+            vec![ReplacementItem::Literal("o".to_owned())],
+            vec![],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        let raise_rule = Rule::new(
+            "a_raising",
+            "aː > eː",
+            vec![Pattern::Literal("aː".to_owned())],
+            vec![ReplacementItem::Literal("eː".to_owned())],
+            vec![],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        let tree = DialectTree::new(vec![
+            DialectNode::new("pie", "PIE", None, vec![]),
+            DialectNode::new("good_parent", "Good", Some("pie".to_owned()), vec![]),
+            DialectNode::new(
+                "good_leaf",
+                "Good Leaf",
+                Some("good_parent".to_owned()),
+                vec![raise_rule],
+            ),
+            DialectNode::new(
+                "broken_leaf",
+                "Broken Leaf",
+                Some("pie".to_owned()),
+                vec![broken_rule],
+            ),
+        ])?;
+
+        let word = Word::from_spaced("t a aː", &inv)?;
+        // Full tree fails on `broken_leaf`.
+        assert!(tree.derive_tree(&word, &inv).is_err());
+
+        // Partial derivation of `good_leaf` succeeds and skips `broken_leaf`.
+        let partial = tree.derive_stages(&word, None, &["good_leaf"], &inv)?;
+        assert_eq!(
+            partial.word_at("good_leaf").map(Word::to_spaced).as_deref(),
+            Some("t a eː")
+        );
+        assert_eq!(partial.word_at("broken_leaf"), None);
+        assert_eq!(
+            partial.stages().keys().cloned().collect::<Vec<_>>(),
+            vec!["good_leaf", "good_parent", "pie"]
+        );
+
+        // Empty target list derives only the starting stage.
+        let root_only = tree.derive_stages(&word, None, &[], &inv)?;
+        assert_eq!(
+            root_only.stages().keys().cloned().collect::<Vec<_>>(),
+            vec!["pie"]
+        );
+
+        // Non-descendant target stage returns StageNotDescendant.
+        assert_eq!(
+            tree.derive_stages(&word, Some("good_parent"), &["broken_leaf"], &inv),
+            Err(EngineError::StageNotDescendant {
+                from_stage: "good_parent".to_owned(),
+                target_stage: "broken_leaf".to_owned(),
+            })
+        );
+
+        // Unknown target or start stage returns UnknownStage.
+        assert_eq!(
+            tree.derive_stages(&word, None, &["missing"], &inv),
+            Err(EngineError::UnknownStage("missing".to_owned()))
+        );
+        assert_eq!(
+            tree.derive_stages(&word, Some("missing"), &["good_leaf"], &inv),
             Err(EngineError::UnknownStage("missing".to_owned()))
         );
         Ok(())

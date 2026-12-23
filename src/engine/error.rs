@@ -76,6 +76,15 @@ pub enum RuleError {
         /// Unbound alpha variable identifier.
         var: String,
     },
+    /// Rule declares more distinct alpha variables than [`MAX_RULE_VARIABLES`](crate::engine::MAX_RULE_VARIABLES).
+    TooManyVariables {
+        /// Identifier of the invalid rule.
+        rule_id: String,
+        /// Number of distinct alpha variables declared in the rule.
+        count: usize,
+        /// Maximum allowed distinct alpha variables per rule.
+        max: usize,
+    },
 }
 
 impl fmt::Display for RuleError {
@@ -128,6 +137,14 @@ impl fmt::Display for RuleError {
             Self::UnboundVariable { rule_id, var } => write!(
                 f,
                 "rule {rule_id:?} replacement references variable {var:?}, which is not guaranteed to be bound by target or every context branch"
+            ),
+            Self::TooManyVariables {
+                rule_id,
+                count,
+                max,
+            } => write!(
+                f,
+                "rule {rule_id:?} declares {count} distinct alpha variables, exceeding the maximum of {max}"
             ),
         }
     }
@@ -223,6 +240,14 @@ pub enum EngineError {
     },
     /// Requested stage identifier does not exist in the [`DialectTree`](crate::engine::DialectTree).
     UnknownStage(String),
+    /// Requested target stage exists in the [`DialectTree`](crate::engine::DialectTree) but is not
+    /// in the subtree rooted at `from_stage`.
+    StageNotDescendant {
+        /// Ancestor stage identifier from which derivation started.
+        from_stage: String,
+        /// Requested stage identifier outside the `from_stage` subtree.
+        target_stage: String,
+    },
     /// Defensive error if rule invariants are violated during evaluation.
     InvalidRule(RuleError),
     /// An error raised while evaluating the rules of a dialect stage.
@@ -246,6 +271,13 @@ impl fmt::Display for EngineError {
                 "rule {rule_id:?}: literal replacement symbol {symbol:?} is not registered in inventory"
             ),
             Self::UnknownStage(stage) => write!(f, "unknown dialect stage {stage:?}"),
+            Self::StageNotDescendant {
+                from_stage,
+                target_stage,
+            } => write!(
+                f,
+                "dialect stage {target_stage:?} is not a descendant of {from_stage:?}"
+            ),
             Self::InvalidRule(err) => write!(f, "invalid rule: {err}"),
             Self::StageFailed { stage_id, source } => write!(f, "stage {stage_id:?}: {source}"),
         }
@@ -305,6 +337,11 @@ mod tests {
                 rule_id: "R_VAR".to_owned(),
                 var: "α".to_owned(),
             },
+            RuleError::TooManyVariables {
+                rule_id: "R_VAR".to_owned(),
+                count: 9,
+                max: 8,
+            },
         ];
         for err in errors {
             assert!(!err.to_string().is_empty());
@@ -351,6 +388,10 @@ mod tests {
                 symbol: "z".to_owned(),
             },
             EngineError::UnknownStage("dorian".to_owned()),
+            EngineError::StageNotDescendant {
+                from_stage: "west".to_owned(),
+                target_stage: "east".to_owned(),
+            },
             EngineError::InvalidRule(RuleError::EmptyId),
         ];
         for err in &errors {
@@ -358,7 +399,7 @@ mod tests {
         }
         assert!(errors[0].to_string().starts_with("rule \"R_MUT\": "));
         assert!(errors[1].to_string().starts_with("rule \"R_LIT\": "));
-        let as_dyn: &dyn Error = &errors[3];
+        let as_dyn: &dyn Error = &errors[4];
         assert!(as_dyn.source().is_some());
     }
 

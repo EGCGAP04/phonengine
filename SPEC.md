@@ -558,13 +558,15 @@ rule unstressed_syncope:
 - **Evaluación y refinamiento local guiado por `DialectTree` (`reconstruct_guided`)**:
   - Construye un `ProtoHypothesis` por cada candidato del *beam* y lo evalúa con `verify_proto` (usando `from_stage`, `config.weights` y `config.ignore_stress`). Si `verify_proto` devuelve `Err(ComparativeError::Engine { .. })`, el candidato se descarta incrementando `discarded_candidates` sin abortar el resto.
   - **Refinamiento local acotado** (cuando `config.refine == true`, `config.max_refinement_steps > 0` y el mejor candidato evaluado todavía tiene `total_distance > 0`):
-    - Ejecuta hasta `config.max_refinement_steps` rondas de descenso determinista sobre el mejor candidato actual `best`, llevando un `BTreeSet<Word>` de protoformas ya evaluadas para no repetir derivaciones.
-    - En cada ronda genera vecinos a 1 edición de `best.proto`:
-      1. **Sustitución**: para cada posición `i`, sustituye `best.proto[i]` por cada uno de los `config.max_refinement_neighbors` segmentos distintos más cercanos del `Inventory` según `(feature_distance asc, symbol asc)`, preservando el `stress` original.
-      2. **Borrado** (si `config.allow_epenthesis && best.proto.len() > 1`): elimina el segmento en la posición `i` (permite recuperar casos con diptongación o prótesis compartida en todas las hijas, p. ej. `*pˈetra` a partir de `pjˈɛrə / pjˈɛtra / pjˈedra`).
+    - Lleva un `BTreeSet<Word>` de protoformas ya evaluadas y otro de semillas ya expandidas para no repetir derivaciones.
+    - **Pasada inicial de des-epéntesis** (cuando `config.allow_epenthesis == true`): si ningún candidato del *beam* logró `total_distance == 0` con coincidencia exacta, prueba eliminar 1 posición sobre cada candidato superviviente del *beam* (compensando de forma general el caso en que todas las hijas comparten una diptongación o prótesis y `None` no pudo entrar en los top candidatos de esa columna, p. ej. `*pˈɛtra` / `*pˈɛdra` a partir de `pjˈɛrə / pjˈedra`).
+    - A continuación, si todavía no se alcanzó `total_distance == 0` con coincidencia exacta, ejecuta hasta `config.max_refinement_steps` rondas de descenso determinista. En cada ronda selecciona hasta dos semillas no expandidas: el mejor candidato no expandido según el ranking guiado y el mejor candidato no expandido según `parsimony_cost`.
+    - Para cada semilla genera vecinos a 1 edición de `seed.proto`:
+      1. **Sustitución**: para cada posición `i`, sustituye `seed.proto[i]` por cada uno de los `config.max_refinement_neighbors` segmentos distintos más cercanos del `Inventory` según `(feature_distance asc, symbol asc)`, preservando el `stress` original.
+      2. **Borrado** (si `config.allow_epenthesis && seed.proto.len() > 1`): elimina el segmento en la posición `i`.
       3. **Ajuste de acento** (si `!config.ignore_stress`): para cada posición silábica `i`, prueba alternar entre `Stress::Primary` y `Stress::Unstressed`, y además mover un `Stress::Primary` existente hacia la posición `i` (recupera desplazamientos prosódicos).
     - Cada vecino nuevo se evalúa con `verify_proto` (tolerando y contando `EngineError` en `discarded_candidates`); su `parsimony_cost` se calcula deterministamente como $\sum_{w \in \text{attested}} \text{align\_pair}(\text{proto}, w, w_{\text{eff}}).\text{cost}()$ y se marca con `refined = true`.
-    - Si algún vecino mejora estrictamente al mejor candidato según el orden de ranking, reemplaza a `best` y continúa la siguiente ronda; si ninguno mejora (o se alcanza `total_distance == 0`), detiene el refinamiento.
+    - El bucle termina antes de agotar `max_refinement_steps` en cuanto se alcanza `total_distance == 0` con coincidencia exacta en todas las etapas atestiguadas o no quedan semillas sin expandir.
 - **Ranking final determinista** (se devuelven hasta `config.max_results` candidatos):
   - En **`reconstruct_guided`**:
     1. `verification.total_distance` ascendente (`u64`).

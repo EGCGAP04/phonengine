@@ -167,10 +167,10 @@ impl BatchVerification {
 
 /// Verifies a single [`ProtoHypothesis`] against `tree` and `inventory`.
 ///
-/// When `hypothesis.from_stage()` is `None` or equals `tree.root_id()`, derivation runs via
-/// [`DialectTree::derive_tree`] (applying any root rules, matching `run` and `compare`).
-/// For any intermediate `from_stage`, derivation runs via [`DialectTree::derive_from_stage`]
-/// (applying rules only on strict descendants of `from_stage`).
+/// Derivation runs via [`DialectTree::derive_stages`], evaluating only the ancestor paths of the
+/// attested stages (applying any root rules when `from_stage` is `None` or equals `tree.root_id()`,
+/// and applying rules only on strict descendants for any intermediate `from_stage`). Unattested
+/// branches are not evaluated.
 ///
 /// # Errors
 ///
@@ -178,7 +178,8 @@ impl BatchVerification {
 ///   `tree`.
 /// - [`ComparativeError::StageNotDescendant`] if an attested stage exists in `tree` but is not in
 ///   the subtree rooted at `from_stage`.
-/// - [`ComparativeError::Engine`] if evaluating sound laws fails on the proto-form.
+/// - [`ComparativeError::Engine`] if evaluating sound laws fails on the proto-form along an
+///   attested lineage.
 pub fn verify_proto(
     tree: &DialectTree,
     inventory: &Inventory,
@@ -192,6 +193,7 @@ pub fn verify_proto(
         });
     }
 
+    let mut target_stages = Vec::with_capacity(hypothesis.attested().len());
     for target_stage in hypothesis.attested().keys() {
         let Some(ancestry) = tree.ancestry(target_stage) else {
             return Err(ComparativeError::UnknownStage {
@@ -204,17 +206,20 @@ pub fn verify_proto(
                 target_stage: target_stage.clone(),
             });
         }
+        target_stages.push(target_stage.as_str());
     }
 
-    let derivation = if resolved_from == tree.root_id() {
-        tree.derive_tree(hypothesis.proto(), inventory)
-    } else {
-        tree.derive_from_stage(hypothesis.proto(), resolved_from, inventory)
-    }
-    .map_err(|source| ComparativeError::Engine {
-        hypothesis_id: hypothesis.id().to_owned(),
-        source,
-    })?;
+    let derivation = tree
+        .derive_stages(
+            hypothesis.proto(),
+            hypothesis.from_stage(),
+            &target_stages,
+            inventory,
+        )
+        .map_err(|source| ComparativeError::Engine {
+            hypothesis_id: hypothesis.id().to_owned(),
+            source,
+        })?;
 
     let effective_weights = if config.ignore_stress {
         DistanceWeights {
@@ -555,6 +560,7 @@ mod tests {
         )?;
         let broken_tree = DialectTree::new(vec![
             DialectNode::new("proto", "Proto", None, vec![]),
+            DialectNode::new("healthy", "Healthy", Some("proto".to_owned()), vec![]),
             DialectNode::new(
                 "broken",
                 "Broken",
@@ -562,6 +568,16 @@ mod tests {
                 vec![broken_rule],
             ),
         ])?;
+        // Attesting only `healthy` succeeds without evaluating the broken sibling branch.
+        let healthy_hyp = ProtoHypothesis::new(
+            "h_healthy_only",
+            Word::from_spaced("p a", &inv)?,
+            None,
+            BTreeMap::from([("healthy".to_owned(), Word::from_spaced("p a", &inv)?)]),
+        )?;
+        let healthy_res = verify_proto(&broken_tree, &inv, &healthy_hyp, &VerifyConfig::default())?;
+        assert!(healthy_res.all_matched());
+
         let broken_hyp = ProtoHypothesis::new(
             "h_engine_err",
             Word::from_spaced("p a", &inv)?,
