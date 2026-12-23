@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - Milestone 7 specification in `SPEC.md` defining automated proto-form reconstruction (`src/comparative/reconstruct.rs` with flat-centroid and exact integer Sankoff phylogenetic parsimony, deterministic stress voting, bounded beam candidate generation, `DialectTree`-guided verification and bounded 1-edit local refinement tolerant of per-candidate `EngineError`s, and `ComparativeError` extensions), partial ancestor-only derivation (`DialectTree::derive_stages`, `EngineError::StageNotDescendant`), the `MAX_RULE_VARIABLES` cap (`RuleError::TooManyVariables`), the `reconstruct` CLI subcommand (supporting both TSV tables and positional forms with `text`/`markdown`/`json` export), and deferred CLI quality-of-life improvements (#7–#12).
+- `MAX_RULE_VARIABLES` (`8`) and `RuleError::TooManyVariables` in `src/engine/` to cap worst-case α-variable binding states in optional and Kleene contexts.
+- `DialectTree::derive_stages` and `EngineError::StageNotDescendant` in `src/engine/dialect.rs` unifying internal tree traversal with `derive_tree` and `derive_from_stage`, and updated `verify_proto` to derive only ancestor paths of attested stages.
+- `std`-only automated proto-form reconstruction in `src/comparative/reconstruct.rs` (`ReconstructConfig`, `ColumnCandidate`, `ColumnReconstruction`, `ReconstructedCandidate`, `ProtoReconstruction`, `BatchReconstruction`, `reconstruct_parsimony`, `reconstruct_guided`, `reconstruct_batch_parsimony`, `reconstruct_batch_guided`, plus `ComparativeError::EmptyInventory` and `ComparativeError::InvalidReconstructConfig`), re-exported from `src/lib.rs`, with unit tests and integration tests against the Romance and Greek historical grammars in `tests/comparative.rs`.
 
 ## [0.3.0] - 2026-12-23
 

@@ -103,6 +103,7 @@ cargo run -- verify examples/pie_to_greek.phon tests/fixtures/greek_hypotheses.t
 │   │   ├── distance.rs
 │   │   ├── error.rs
 │   │   ├── mod.rs
+│   │   ├── reconstruct.rs
 │   │   └── verify.rs
 │   ├── dsl/
 │   │   ├── error.rs

@@ -11,6 +11,12 @@ use crate::phonology::{
 
 use super::error::RuleError;
 
+/// Maximum number of distinct alpha variable names allowed in a single [`Rule`].
+///
+/// Caps worst-case binding-state combinations in optional and Kleene contexts at
+/// `2^MAX_RULE_VARIABLES` (256), preventing unbounded CPU/memory consumption on untrusted rules.
+pub const MAX_RULE_VARIABLES: usize = 8;
+
 /// Named set of segment symbols forming a phonological natural class.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NaturalClass {
@@ -404,6 +410,8 @@ impl Rule {
     /// - [`RuleError::ConflictingFeatureConstraint`] if a segment spec constrains/mutates the same field twice.
     /// - [`RuleError::InvalidVariableName`], [`RuleError::InvalidVariablePolarity`], or
     ///   [`RuleError::IncompatibleVariableDomain`] on malformed alpha variable declarations.
+    /// - [`RuleError::TooManyVariables`] if the rule declares more than [`MAX_RULE_VARIABLES`]
+    ///   distinct alpha variable names.
     /// - [`RuleError::UnboundVariable`] if `replacement` reads a variable not guaranteed to be bound.
     pub fn with_environments(
         id: impl Into<String>,
@@ -664,6 +672,14 @@ fn validate_variables(
                 }
             }
         }
+    }
+
+    if domains.len() > MAX_RULE_VARIABLES {
+        return Err(RuleError::TooManyVariables {
+            rule_id: rule_id.to_owned(),
+            count: domains.len(),
+            max: MAX_RULE_VARIABLES,
+        });
     }
 
     Ok(())
@@ -1169,6 +1185,40 @@ mod tests {
             Err(RuleError::UnboundVariable {
                 rule_id: "R_UNBOUND_BRANCH".to_owned(),
                 var: "s".to_owned(),
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rule_enforces_max_rule_variables_cap() -> Result<(), RuleError> {
+        let make_rule = |var_count: usize| -> Result<Rule, RuleError> {
+            let right: Vec<ContextElement> = (0..var_count)
+                .map(|idx| {
+                    ContextElement::Optional(Pattern::Constrained(
+                        ConstrainedPattern::new(PatternBase::Features(FeaturePattern::new()))
+                            .with_var(FeatureVar::same(FeatureField::Voiced, format!("v{idx}"))),
+                    ))
+                })
+                .collect();
+            Rule::new(
+                "R_VAR_CAP",
+                "Variable cap test",
+                vec![Pattern::Literal("a".to_owned())],
+                vec![ReplacementItem::Literal("e".to_owned())],
+                vec![],
+                right,
+                ApplicationMode::Simultaneous,
+            )
+        };
+
+        assert!(make_rule(MAX_RULE_VARIABLES).is_ok());
+        assert_eq!(
+            make_rule(MAX_RULE_VARIABLES + 1),
+            Err(RuleError::TooManyVariables {
+                rule_id: "R_VAR_CAP".to_owned(),
+                count: MAX_RULE_VARIABLES + 1,
+                max: MAX_RULE_VARIABLES,
             })
         );
         Ok(())

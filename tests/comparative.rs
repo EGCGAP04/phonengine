@@ -1,11 +1,12 @@
-//! External integration tests for Milestone 6 comparative reconstruction (`src/comparative/`).
+//! External integration tests for Milestone 6–7 comparative reconstruction (`src/comparative/`).
 
 use std::collections::BTreeMap;
 
 use phonengine::{
-    CognateSet, ComparativeError, CorrespondenceConfig, DistanceWeights, ProtoHypothesis,
-    VerifyConfig, WordPosition, align_cognates, extract_correspondences, parse_program,
-    tokenize_word, verify_proto, verify_proto_batch,
+    CognateSet, ComparativeError, CorrespondenceConfig, DistanceWeights, MAX_RULE_VARIABLES,
+    ProtoHypothesis, ReconstructConfig, VerifyConfig, WordPosition, align_cognates,
+    extract_correspondences, parse_program, reconstruct_batch_guided, reconstruct_batch_parsimony,
+    reconstruct_guided, reconstruct_parsimony, tokenize_word, verify_proto, verify_proto_batch,
 };
 
 const LATIN_TO_ROMANCE_DSL: &str = include_str!("../examples/latin_to_romance.phon");
@@ -320,6 +321,185 @@ fn verifies_root_intermediate_mismatched_and_stress_tolerant_proto_hypotheses()
         },
     )?;
     assert!(lenient_pgk.all_matched());
+
+    Ok(())
+}
+
+#[test]
+fn reconstructs_romance_and_greek_proto_forms_guided_and_parsimony()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(MAX_RULE_VARIABLES, 8);
+
+    // 1. Classical Latin -> Romance guided batch reconstruction on all 5 fixture cognates.
+    let romance = parse_program(LATIN_TO_ROMANCE_DSL)?;
+    let r_tree = romance
+        .dialect_tree
+        .as_ref()
+        .ok_or("expected romance dialect tree")?;
+    let r_inv = &romance.inventory;
+
+    let romance_sets = vec![
+        CognateSet::new(
+            "life",
+            BTreeMap::from([
+                ("french".to_owned(), tokenize_word("vˈiə", r_inv)?),
+                ("italian".to_owned(), tokenize_word("vˈita", r_inv)?),
+                ("spanish".to_owned(), tokenize_word("vˈida", r_inv)?),
+            ]),
+        )?,
+        CognateSet::new(
+            "fate",
+            BTreeMap::from([
+                ("french".to_owned(), tokenize_word("fˈeə", r_inv)?),
+                ("italian".to_owned(), tokenize_word("fˈata", r_inv)?),
+                ("spanish".to_owned(), tokenize_word("hˈada", r_inv)?),
+            ]),
+        )?,
+        CognateSet::new(
+            "stone",
+            BTreeMap::from([
+                ("french".to_owned(), tokenize_word("pjˈɛrə", r_inv)?),
+                ("italian".to_owned(), tokenize_word("pjˈɛtra", r_inv)?),
+                ("spanish".to_owned(), tokenize_word("pjˈedra", r_inv)?),
+            ]),
+        )?,
+        CognateSet::new(
+            "wall",
+            BTreeMap::from([
+                ("french".to_owned(), tokenize_word("mˈyr", r_inv)?),
+                ("italian".to_owned(), tokenize_word("mˈuro", r_inv)?),
+                ("spanish".to_owned(), tokenize_word("mˈuro", r_inv)?),
+            ]),
+        )?,
+        CognateSet::new(
+            "moon",
+            BTreeMap::from([
+                ("french".to_owned(), tokenize_word("lˈynə", r_inv)?),
+                ("italian".to_owned(), tokenize_word("lˈuna", r_inv)?),
+                ("spanish".to_owned(), tokenize_word("lˈuna", r_inv)?),
+            ]),
+        )?,
+    ];
+
+    let guided = reconstruct_batch_guided(
+        &romance_sets,
+        r_tree,
+        r_inv,
+        None,
+        &ReconstructConfig::default(),
+    )?;
+    assert_eq!(guided.total_sets, 5);
+    assert_eq!(guided.exact_matches, 5);
+    assert_eq!(guided.total_distance, 0);
+
+    // `stone` specifically exercises guided refinement deleting shared diphthongal `j`.
+    let stone_best = guided.results[2].best().ok_or("expected stone candidate")?;
+    assert!(
+        matches!(stone_best.proto.to_compact().as_str(), "pˈɛtra" | "pˈetra"),
+        "unexpected reconstructed stone proto-form: {}",
+        stone_best.proto.to_compact()
+    );
+    assert!(stone_best.refined);
+    assert!(
+        stone_best
+            .verification
+            .as_ref()
+            .is_some_and(|v| v.all_matched() && v.total_distance == 0)
+    );
+
+    // Intermediate guided reconstruction at `western_romance` (`spanish` + `french`).
+    let wr_stone = CognateSet::new(
+        "stone_wr",
+        BTreeMap::from([
+            ("french".to_owned(), tokenize_word("pjˈɛrə", r_inv)?),
+            ("spanish".to_owned(), tokenize_word("pjˈedra", r_inv)?),
+        ]),
+    )?;
+    let wr_rec = reconstruct_guided(
+        &wr_stone,
+        r_tree,
+        r_inv,
+        Some("western_romance"),
+        &ReconstructConfig::default(),
+    )?;
+    assert_eq!(wr_rec.from_stage.as_deref(), Some("western_romance"));
+    let wr_best = wr_rec.best().ok_or("expected wr candidate")?;
+    assert_eq!(wr_best.proto.to_compact(), "pˈɛdra");
+    assert!(
+        wr_best
+            .verification
+            .as_ref()
+            .is_some_and(|v| v.all_matched())
+    );
+
+    // Non-descendant stage rejected cleanly.
+    assert_eq!(
+        reconstruct_guided(
+            &romance_sets[0],
+            r_tree,
+            r_inv,
+            Some("western_romance"),
+            &ReconstructConfig::default(),
+        ),
+        Err(ComparativeError::StageNotDescendant {
+            from_stage: "western_romance".to_owned(),
+            target_stage: "italian".to_owned(),
+        })
+    );
+
+    // Tree-agnostic parsimony batch runs deterministically without sound laws.
+    let parsimony =
+        reconstruct_batch_parsimony(&romance_sets, r_inv, &ReconstructConfig::default())?;
+    assert_eq!(parsimony.total_sets, 5);
+    assert_eq!(parsimony.exact_matches, 0);
+    assert!(parsimony.results.iter().all(|r| r.best().is_some()));
+
+    // 2. PIE -> Ancient Greek guided reconstruction (from `proto_greek` and from `pie`).
+    let greek = parse_program(PIE_TO_GREEK_DSL)?;
+    let g_tree = greek
+        .dialect_tree
+        .as_ref()
+        .ok_or("expected greek dialect tree")?;
+    let g_inv = &greek.inventory;
+
+    let mother_set = CognateSet::new(
+        "mother",
+        BTreeMap::from([
+            ("attic".to_owned(), tokenize_word("mˈeːteːr", g_inv)?),
+            ("doric".to_owned(), tokenize_word("mˈaːteːr", g_inv)?),
+            ("ionic".to_owned(), tokenize_word("mˈeːteːr", g_inv)?),
+        ]),
+    )?;
+    let mother_rec = reconstruct_guided(
+        &mother_set,
+        g_tree,
+        g_inv,
+        Some("proto_greek"),
+        &ReconstructConfig::default(),
+    )?;
+    let mother_best = mother_rec.best().ok_or("expected greek mother candidate")?;
+    assert_eq!(mother_best.proto.to_compact(), "mˈaːteːr");
+    assert!(
+        mother_best
+            .verification
+            .as_ref()
+            .is_some_and(|v| v.all_matched() && v.total_distance == 0)
+    );
+
+    // Parsimony on `region` (`kʰˈoːraː` / `kʰˈoːraː` / `kʰˈoːreː`) reconstructs `kʰˈoːraː`.
+    let region_set = CognateSet::new(
+        "region",
+        BTreeMap::from([
+            ("attic".to_owned(), tokenize_word("kʰˈoːraː", g_inv)?),
+            ("doric".to_owned(), tokenize_word("kʰˈoːraː", g_inv)?),
+            ("ionic".to_owned(), tokenize_word("kʰˈoːreː", g_inv)?),
+        ]),
+    )?;
+    let region_pars = reconstruct_parsimony(&region_set, g_inv, &ReconstructConfig::default())?;
+    assert_eq!(
+        region_pars.best().map(|c| c.proto.to_compact()).as_deref(),
+        Some("kʰˈoːraː")
+    );
 
     Ok(())
 }

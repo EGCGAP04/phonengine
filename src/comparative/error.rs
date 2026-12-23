@@ -68,6 +68,10 @@ pub enum ComparativeError {
         /// Underlying engine error.
         source: EngineError,
     },
+    /// Reconstruction was invoked with an empty [`Inventory`](crate::phonology::Inventory).
+    EmptyInventory,
+    /// Reconstruction configuration contained an invalid parameter value.
+    InvalidReconstructConfig(String),
 }
 
 impl fmt::Display for ComparativeError {
@@ -116,6 +120,12 @@ impl fmt::Display for ComparativeError {
                 hypothesis_id,
                 source,
             } => write!(f, "hypothesis \"{hypothesis_id}\": {source}"),
+            Self::EmptyInventory => {
+                f.write_str("cannot reconstruct proto-forms with an empty inventory")
+            }
+            Self::InvalidReconstructConfig(reason) => {
+                write!(f, "invalid reconstruction configuration: {reason}")
+            }
         }
     }
 }
@@ -165,12 +175,16 @@ mod tests {
                 hypothesis_id: "fire".to_owned(),
                 source: engine_err,
             },
+            ComparativeError::EmptyInventory,
+            ComparativeError::InvalidReconstructConfig("beam_width must be at least 1".to_owned()),
         ];
 
         for err in &cases {
             assert!(!err.to_string().is_empty());
         }
         assert!(cases[0].source().is_none());
-        assert!(cases.last().and_then(|err| err.source()).is_some());
+        assert!(cases[10].source().is_some());
+        assert!(cases[11].source().is_none());
+        assert!(cases[12].source().is_none());
     }
 }
