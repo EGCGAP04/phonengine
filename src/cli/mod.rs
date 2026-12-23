@@ -417,6 +417,7 @@ fn verify_command<R: BufRead>(
         &contents,
         &source_name,
         from_stage,
+        tree,
         &program.inventory,
         export.spaced,
     )?;
@@ -494,6 +495,12 @@ fn parse_positional_align_forms(
             (format!("w{}", idx + 1), item.trim())
         };
 
+        if raw_word.is_empty() || raw_word == "-" {
+            return Err(CliError::InvalidAlignInput(format!(
+                "form for variety {variety:?} cannot be empty or \"-\""
+            )));
+        }
+
         let word = parse_word(raw_word, inventory, spaced)?;
         if map.insert(variety.clone(), word).is_some() {
             return Err(CliError::DuplicateVariety(variety));
@@ -564,6 +571,14 @@ fn parse_tsv_rows<'a>(input: &'a str, path: &str) -> Result<TsvTable<'a>, CliErr
         });
     };
 
+    if rows.is_empty() {
+        return Err(CliError::InvalidTable {
+            path: path.to_owned(),
+            line: header_line,
+            message: "TSV table contains no data rows".to_owned(),
+        });
+    }
+
     Ok(TsvTable {
         header_line,
         headers,
@@ -588,15 +603,51 @@ fn parse_cognates_tsv(
     }
 
     let varieties = &table.headers[1..];
+    let mut seen_ids = BTreeSet::new();
     let mut sets = Vec::with_capacity(table.rows.len());
-    for (_, cells) in table.rows {
+    for (line_num, cells) in table.rows {
         let id = cells[0];
+        if id.is_empty() {
+            return Err(CliError::InvalidTable {
+                path: path.to_owned(),
+                line: line_num,
+                message: "column \"id\" cannot be empty".to_owned(),
+            });
+        }
+        if !seen_ids.insert(id) {
+            return Err(CliError::InvalidTable {
+                path: path.to_owned(),
+                line: line_num,
+                message: format!("duplicate cognate id {id:?}"),
+            });
+        }
+
         let mut forms = BTreeMap::new();
         for (&variety, &raw_word) in varieties.iter().zip(cells[1..].iter()) {
-            let word = parse_word(raw_word, inventory, spaced)?;
+            if raw_word.is_empty() || raw_word == "-" {
+                return Err(CliError::InvalidTable {
+                    path: path.to_owned(),
+                    line: line_num,
+                    message: format!(
+                        "column {variety:?} cannot be empty or \"-\" (missing lexical forms are not allowed in cognate tables)"
+                    ),
+                });
+            }
+            let word =
+                parse_word(raw_word, inventory, spaced).map_err(|err| CliError::InvalidTable {
+                    path: path.to_owned(),
+                    line: line_num,
+                    message: format!("column {variety:?}: {err}"),
+                })?;
             forms.insert(variety.to_owned(), word);
         }
-        sets.push(CognateSet::new(id, forms)?);
+        sets.push(
+            CognateSet::new(id, forms).map_err(|err| CliError::InvalidTable {
+                path: path.to_owned(),
+                line: line_num,
+                message: err.to_string(),
+            })?,
+        );
     }
     Ok(sets)
 }
@@ -605,6 +656,7 @@ fn parse_hypotheses_tsv(
     input: &str,
     path: &str,
     from_stage: Option<&str>,
+    tree: &DialectTree,
     inventory: &Inventory,
     spaced: bool,
 ) -> Result<Vec<ProtoHypothesis>, CliError> {
@@ -623,24 +675,72 @@ fn parse_hypotheses_tsv(
     }
 
     let stages = &table.headers[2..];
+    for &stage_id in stages {
+        if tree.node(stage_id).is_none() {
+            return Err(CliError::InvalidTable {
+                path: path.to_owned(),
+                line: table.header_line,
+                message: format!("unknown stage {stage_id:?} in dialect tree"),
+            });
+        }
+    }
+
+    let mut seen_ids = BTreeSet::new();
     let mut hypotheses = Vec::with_capacity(table.rows.len());
-    for (_, cells) in table.rows {
+    for (line_num, cells) in table.rows {
         let id = cells[0];
-        let proto = parse_word(cells[1], inventory, spaced)?;
+        if id.is_empty() {
+            return Err(CliError::InvalidTable {
+                path: path.to_owned(),
+                line: line_num,
+                message: "column \"id\" cannot be empty".to_owned(),
+            });
+        }
+        if !seen_ids.insert(id) {
+            return Err(CliError::InvalidTable {
+                path: path.to_owned(),
+                line: line_num,
+                message: format!("duplicate hypothesis id {id:?}"),
+            });
+        }
+
+        let raw_proto = cells[1];
+        if raw_proto.is_empty() || raw_proto == "-" {
+            return Err(CliError::InvalidTable {
+                path: path.to_owned(),
+                line: line_num,
+                message: "column \"proto\" cannot be empty or \"-\"".to_owned(),
+            });
+        }
+        let proto =
+            parse_word(raw_proto, inventory, spaced).map_err(|err| CliError::InvalidTable {
+                path: path.to_owned(),
+                line: line_num,
+                message: format!("column \"proto\": {err}"),
+            })?;
+
         let mut attested = BTreeMap::new();
         for (&stage_id, &raw_word) in stages.iter().zip(cells[2..].iter()) {
             if raw_word.is_empty() || raw_word == "-" {
                 continue;
             }
-            let word = parse_word(raw_word, inventory, spaced)?;
+            let word =
+                parse_word(raw_word, inventory, spaced).map_err(|err| CliError::InvalidTable {
+                    path: path.to_owned(),
+                    line: line_num,
+                    message: format!("column {stage_id:?}: {err}"),
+                })?;
             attested.insert(stage_id.to_owned(), word);
         }
-        hypotheses.push(ProtoHypothesis::new(
-            id,
-            proto,
-            from_stage.map(str::to_owned),
-            attested,
-        )?);
+        hypotheses.push(
+            ProtoHypothesis::new(id, proto, from_stage.map(str::to_owned), attested).map_err(
+                |err| CliError::InvalidTable {
+                    path: path.to_owned(),
+                    line: line_num,
+                    message: err.to_string(),
+                },
+            )?,
+        );
     }
     Ok(hypotheses)
 }
@@ -1095,6 +1195,120 @@ stage ionic "Ionic Greek" from proto_greek {
         ));
 
         let _ = fs::remove_file(flat_path);
+        let _ = fs::remove_file(tree_path);
+    }
+
+    #[test]
+    fn comparative_cli_rejects_empty_forms_duplicate_ids_empty_tables_and_unknown_header_stages() {
+        let tree_path = write_temp_file("comparative_strict.phon", TREE_DSL);
+        let tree_arg = tree_path.to_str().expect("utf8 path");
+
+        // Positional `align` rejects empty and `-` forms (labeled and unlabeled).
+        for bad_args in [
+            vec!["phonengine", "align", tree_arg, "attic=", "ionic=tʰeːs"],
+            vec!["phonengine", "align", tree_arg, "attic=-", "ionic=tʰeːs"],
+            vec!["phonengine", "align", tree_arg, "", "tʰeːs"],
+            vec!["phonengine", "align", tree_arg, "--", "-", "tʰeːs"],
+        ] {
+            let cli = Cli::try_parse_from(bad_args.clone()).expect("valid clap args");
+            let err =
+                execute(cli, &mut Cursor::new(b""), &mut Vec::new()).expect_err("must reject");
+            assert!(
+                matches!(err, CliError::InvalidAlignInput(_)),
+                "expected InvalidAlignInput for {bad_args:?}, got {err:?}"
+            );
+        }
+
+        // Cognates TSV validation: header-only, empty cell, `-` cell, empty id, duplicate id,
+        // and tokenization error with file/line/column context.
+        let bad_cognates: &[(&str, usize, &str)] = &[
+            ("id\tattic\tionic\n", 1, "no data rows"),
+            ("id\tattic\tionic\none\t\ttʰeːs\n", 2, "column \"attic\""),
+            ("id\tattic\tionic\none\t-\ttʰeːs\n", 2, "column \"attic\""),
+            ("id\tattic\tionic\n\ttʰeːs\ttʰeːs\n", 2, "column \"id\""),
+            (
+                "id\tattic\tionic\none\ttʰeːs\ttʰeːs\none\traːs\treːs\n",
+                3,
+                "duplicate cognate id \"one\"",
+            ),
+            (
+                "id\tattic\tionic\n# comment\none\ttʰeːs\txyz\n",
+                3,
+                "column \"ionic\": failed to tokenize",
+            ),
+        ];
+
+        for &(tsv, expected_line, expected_substr) in bad_cognates {
+            let cli =
+                Cli::try_parse_from(["phonengine", "correspondences", tree_arg, "-"]).expect("cli");
+            let err = execute(cli, &mut Cursor::new(tsv.as_bytes()), &mut Vec::new())
+                .expect_err("must reject invalid cognates TSV");
+            assert!(
+                matches!(
+                    err,
+                    CliError::InvalidTable {
+                        ref path,
+                        line,
+                        ref message
+                    } if path == "stdin" && line == expected_line && message.contains(expected_substr)
+                ),
+                "unexpected error for {tsv:?}: {err:?}"
+            );
+        }
+
+        // Hypotheses TSV validation: header-only (`--check`), unknown header stage even when
+        // all cells are `-`, empty/dash `proto`, empty id, duplicate id, all-omitted row, and
+        // tokenization error with line & column context.
+        let bad_hypotheses: &[(&str, usize, &str)] = &[
+            ("id\tproto\tattic\tionic\n", 1, "no data rows"),
+            (
+                "id\tproto\tattic\tattic_typo\none\traːs\traːs\t-\n",
+                1,
+                "unknown stage \"attic_typo\"",
+            ),
+            ("id\tproto\tattic\none\t\traːs\n", 2, "column \"proto\""),
+            ("id\tproto\tattic\none\t-\traːs\n", 2, "column \"proto\""),
+            ("id\tproto\tattic\n\traːs\traːs\n", 2, "column \"id\""),
+            (
+                "id\tproto\tattic\none\traːs\traːs\none\ttʰaːs\ttʰeːs\n",
+                3,
+                "duplicate hypothesis id \"one\"",
+            ),
+            (
+                "id\tproto\tattic\tionic\none\traːs\t-\t\n",
+                2,
+                "at least one attested",
+            ),
+            (
+                "id\tproto\tattic\none\txyz\traːs\n",
+                2,
+                "column \"proto\": failed to tokenize",
+            ),
+            (
+                "id\tproto\tattic\none\traːs\txyz\n",
+                2,
+                "column \"attic\": failed to tokenize",
+            ),
+        ];
+
+        for &(tsv, expected_line, expected_substr) in bad_hypotheses {
+            let cli = Cli::try_parse_from(["phonengine", "verify", tree_arg, "-", "--check"])
+                .expect("cli");
+            let err = execute(cli, &mut Cursor::new(tsv.as_bytes()), &mut Vec::new())
+                .expect_err("must reject invalid hypotheses TSV");
+            assert!(
+                matches!(
+                    err,
+                    CliError::InvalidTable {
+                        ref path,
+                        line,
+                        ref message
+                    } if path == "stdin" && line == expected_line && message.contains(expected_substr)
+                ),
+                "unexpected error for {tsv:?}: {err:?}"
+            );
+        }
+
         let _ = fs::remove_file(tree_path);
     }
 }

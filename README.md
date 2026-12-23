@@ -44,6 +44,22 @@ cargo run -- correspondences examples/latin_to_romance.phon tests/fixtures/roman
 cargo run -- verify examples/pie_to_greek.phon tests/fixtures/greek_hypotheses.tsv --check
 ```
 
+### Comparative TSV table formats
+
+`align --cognates`, `correspondences`, and `verify` read UTF-8 tab-separated (`.tsv`) tables (or `-` for `stdin`). A leading UTF-8 BOM is stripped, blank lines and `#`/`//` comment lines are ignored, every table must contain a header and at least one data row, and row IDs must be non-empty and unique:
+
+- **Cognates table** (`align --cognates`, `correspondences`): header `id<TAB><var1><TAB><var2>[<TAB><var3>...]`. Every variety cell must be non-empty and not `-` (missing lexical items are rejected rather than treated as phonological elision).
+  ```tsv
+  id	french	italian	spanish
+  life	vˈiə	vˈita	vˈida
+  fate	fˈeə	fˈata	hˈada
+  ```
+- **Hypotheses table** (`verify`): header `id<TAB>proto<TAB><stage1>[<TAB><stage2>...]`, where every stage column must exist in the dialect tree. `proto` must be non-empty; in stage columns, an empty cell or `-` omits that stage for that row (at least one stage must be attested per row).
+  ```tsv
+  id	proto	attic	ionic	doric
+  region	gʰˈoːraː	kʰˈoːraː	kʰˈoːreː	-
+  ```
+
 ## Project structure
 
 ```text

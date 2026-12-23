@@ -1157,3 +1157,77 @@ fn verify_command_supports_root_intermediate_ignore_stress_and_check_exit_codes(
     assert!(written_report.contains("[MISMATCH] region: *gʰˈoːraː (from: pie, 0/1, distance: 6)"));
     assert!(written_report.contains("predicted kʰˈoːraː != attested kʰˈoːreː (distance: 6)"));
 }
+
+#[test]
+fn comparative_commands_reject_malformed_tables_empty_cells_and_unknown_header_stages() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let romance_rules = manifest_dir.join("examples").join("latin_to_romance.phon");
+    let greek_rules = manifest_dir.join("examples").join("pie_to_greek.phon");
+    let romance = romance_rules.to_str().expect("utf8 path");
+    let greek = greek_rules.to_str().expect("utf8 path");
+
+    // 1. Positional `align` rejects empty form (`french=`) and `-`.
+    let align_empty = run_cli(&["align", romance, "french=", "italian=vˈita"], None);
+    assert_eq!(align_empty.status.code(), Some(1));
+    assert!(stderr_str(&align_empty).contains("cannot be empty or \"-\""));
+
+    // 2. `correspondences` rejects empty variety cell (missing form != phonological elision).
+    let missing_cognate_cell = run_cli(
+        &["correspondences", romance, "-"],
+        Some("id\tfrench\titalian\tspanish\nlife\tvˈiə\tvˈita\tvˈida\nfate\t\tfˈata\thˈada\n"),
+    );
+    assert_eq!(missing_cognate_cell.status.code(), Some(1));
+    let err = stderr_str(&missing_cognate_cell);
+    assert!(err.contains("at line 3") && err.contains("column \"french\""));
+
+    // 3. `correspondences` rejects duplicate cognate IDs.
+    let dup_cognate = run_cli(
+        &["correspondences", romance, "-"],
+        Some("id\tfrench\titalian\nlife\tvˈiə\tvˈita\nlife\tvˈiə\tvˈita\n"),
+    );
+    assert_eq!(dup_cognate.status.code(), Some(1));
+    let err = stderr_str(&dup_cognate);
+    assert!(err.contains("at line 3") && err.contains("duplicate cognate id \"life\""));
+
+    // 4. `align --cognates` rejects header-only TSV table.
+    let empty_align_tsv = run_cli(
+        &["align", romance, "--cognates", "-"],
+        Some("id\tfrench\titalian\n"),
+    );
+    assert_eq!(empty_align_tsv.status.code(), Some(1));
+    assert!(stderr_str(&empty_align_tsv).contains("no data rows"));
+
+    // 5. `verify --check` rejects header-only TSV table (truncated CI input).
+    let empty_verify_tsv = run_cli(
+        &["verify", greek, "-", "--check"],
+        Some("id\tproto\tattic\tionic\n"),
+    );
+    assert_eq!(empty_verify_tsv.status.code(), Some(1));
+    assert!(stderr_str(&empty_verify_tsv).contains("no data rows"));
+
+    // 6. `verify` rejects a misspelled stage column in the header even when every cell is `-`.
+    let typo_header = run_cli(
+        &["verify", greek, "-", "--check"],
+        Some("id\tproto\tattic\tdorik\nregion\tgʰˈoːraː\tkʰˈoːraː\t-\n"),
+    );
+    assert_eq!(typo_header.status.code(), Some(1));
+    let err = stderr_str(&typo_header);
+    assert!(err.contains("at line 1") && err.contains("unknown stage \"dorik\""));
+
+    // 7. `verify` rejects empty `proto`, duplicate `id`, and reports file/line/column on bad tokens.
+    let empty_proto = run_cli(
+        &["verify", greek, "-"],
+        Some("id\tproto\tattic\nregion\t\tkʰˈoːraː\n"),
+    );
+    assert_eq!(empty_proto.status.code(), Some(1));
+    let err = stderr_str(&empty_proto);
+    assert!(err.contains("at line 2") && err.contains("column \"proto\""));
+
+    let bad_token = run_cli(
+        &["verify", greek, "-"],
+        Some("id\tproto\tattic\nregion\tgʰˈoːraː\t???\n"),
+    );
+    assert_eq!(bad_token.status.code(), Some(1));
+    let err = stderr_str(&bad_token);
+    assert!(err.contains("at line 2") && err.contains("column \"attic\""));
+}

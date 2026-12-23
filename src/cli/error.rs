@@ -66,7 +66,7 @@ pub enum CliError {
         /// Description of the table format violation.
         message: String,
     },
-    /// Invalid positional argument passed to `align` (empty variety or mixed labeled/unlabeled).
+    /// Invalid positional argument passed to `align` (empty variety, empty/`-` form, or mixed labeled/unlabeled).
     InvalidAlignInput(String),
     /// Fewer than 2 positional forms were passed to `align`.
     InsufficientAlignForms,

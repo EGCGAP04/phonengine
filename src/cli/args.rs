@@ -109,6 +109,11 @@ pub enum Command {
     },
 
     /// Align cognate forms using phonological feature distance.
+    ///
+    /// Pass 2+ positional forms (`WORD` or `VARIETY=WORD`, non-empty and not `-`) or a UTF-8 TSV
+    /// cognates table via `--cognates` / stdin with header `id\t<var1>\t<var2>...`, at least one
+    /// data row, unique non-empty IDs, and non-empty variety cells (blank and `#`/`//` lines are
+    /// ignored).
     Align {
         /// Path to the DSL rules file declaring the segment inventory (or '-' for stdin).
         rules: PathBuf,
@@ -117,7 +122,7 @@ pub enum Command {
         #[arg(conflicts_with = "cognates")]
         forms: Vec<String>,
 
-        /// Path to a UTF-8 TSV table of cognate sets (`id\tvar1\tvar2...`).
+        /// Path to a UTF-8 TSV table of cognate sets (`id\tvar1\tvar2...`, or '-' for stdin).
         #[arg(short = 'c', long = "cognates", value_name = "PATH")]
         cognates: Option<PathBuf>,
 
@@ -127,11 +132,15 @@ pub enum Command {
     },
 
     /// Extract regular sound-correspondence tables from aligned cognate sets.
+    ///
+    /// Expects a UTF-8 TSV cognates table with header `id\t<var1>\t<var2>...`, at least one data
+    /// row, unique non-empty IDs, and non-empty variety cells (not `-`; blank and `#`/`//` lines
+    /// are ignored).
     Correspondences {
         /// Path to the DSL rules file declaring the segment inventory (or '-' for stdin).
         rules: PathBuf,
 
-        /// Path to a UTF-8 TSV table of cognate sets (or '-' for stdin).
+        /// Path to a UTF-8 TSV table of cognate sets (`id\tvar1\tvar2...`, or '-' for stdin).
         cognates: PathBuf,
 
         /// Minimum occurrence count required to classify a correspondence as regular.
@@ -148,11 +157,16 @@ pub enum Command {
     },
 
     /// Verify candidate proto-forms against a dialect tree.
+    ///
+    /// Expects a UTF-8 TSV hypotheses table with header `id\tproto\t<stage1>[\t<stage2>...]`,
+    /// where every stage column exists in the dialect tree, with at least one data row, unique
+    /// non-empty IDs, and non-empty `proto` forms. In attested stage columns, an empty cell or `-`
+    /// omits that stage for that row (blank and `#`/`//` lines are ignored).
     Verify {
         /// Path to the DSL rules file defining a dialect tree (or '-' for stdin).
         rules: PathBuf,
 
-        /// Path to a UTF-8 TSV table of proto-form hypotheses (or '-' for stdin).
+        /// Path to a UTF-8 TSV table of proto-form hypotheses (`id\tproto\tstage1...`, or '-' for stdin).
         hypotheses: PathBuf,
 
         /// Optional ancestor stage ID to start verification from (defaults to tree root).
