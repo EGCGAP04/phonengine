@@ -1231,3 +1231,179 @@ fn comparative_commands_reject_malformed_tables_empty_cells_and_unknown_header_s
     let err = stderr_str(&bad_token);
     assert!(err.contains("at line 2") && err.contains("column \"attic\""));
 }
+
+#[test]
+fn reconstruct_command_supports_guided_parsimony_intermediate_and_all_formats() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let romance_rules = manifest_dir.join("examples").join("latin_to_romance.phon");
+    let romance_tsv = manifest_dir
+        .join("tests")
+        .join("fixtures")
+        .join("romance_cognates.tsv");
+    let rules = romance_rules.to_str().expect("utf8 path");
+    let tsv = romance_tsv.to_str().expect("utf8 path");
+
+    // 1. Guided batch reconstruction on the 5 bundled Romance cognates (text, markdown, json).
+    let guided_text = run_cli(
+        &["reconstruct", rules, "--cognates", tsv, "--top", "2"],
+        None,
+    );
+    assert!(
+        guided_text.status.success(),
+        "stderr: {}",
+        stderr_str(&guided_text)
+    );
+    let text_out = stdout_str(&guided_text);
+    assert!(text_out.contains("life (mode: guided, from: classical_latin"));
+    assert!(text_out.contains("stone (mode: guided, from: classical_latin"));
+    assert!(text_out.contains("Summary: 5/5 exact matches, total distance: 0"));
+
+    let guided_md = run_cli(
+        &[
+            "reconstruct",
+            rules,
+            "--cognates",
+            tsv,
+            "--top",
+            "1",
+            "-f",
+            "markdown",
+        ],
+        None,
+    );
+    assert!(
+        guided_md.status.success(),
+        "stderr: {}",
+        stderr_str(&guided_md)
+    );
+    let md_out = stdout_str(&guided_md);
+    assert!(md_out.contains("| Rank | Proto | Distance | Matched | Parsimony | Refined |"));
+    assert!(md_out.contains("| Exact matches | 5/5 |"));
+
+    let guided_json = run_cli(
+        &[
+            "reconstruct",
+            rules,
+            "--from-stage",
+            "western_romance",
+            "--top",
+            "1",
+            "-f",
+            "json",
+            "french=pjˈɛrə",
+            "spanish=pjˈedra",
+        ],
+        None,
+    );
+    assert!(
+        guided_json.status.success(),
+        "stderr: {}",
+        stderr_str(&guided_json)
+    );
+    let json_out = stdout_str(&guided_json);
+    assert!(json_out.contains("\"command\": \"reconstruct\""));
+    assert!(json_out.contains("\"mode\": \"guided\""));
+    assert!(json_out.contains("\"from_stage\": \"western_romance\""));
+    assert!(json_out.contains("\"proto\": \"pˈɛdra\""));
+    assert!(json_out.contains("\"all_matched\": true"));
+
+    // 2. Parsimony mode (`--no-rules`) with positional unlabeled forms and JSON export.
+    let parsimony_json = run_cli(
+        &[
+            "reconstruct",
+            rules,
+            "--no-rules",
+            "--top",
+            "2",
+            "-f",
+            "json",
+            "vˈiə",
+            "vˈita",
+            "vˈida",
+        ],
+        None,
+    );
+    assert!(
+        parsimony_json.status.success(),
+        "stderr: {}",
+        stderr_str(&parsimony_json)
+    );
+    let p_out = stdout_str(&parsimony_json);
+    assert!(p_out.contains("\"mode\": \"parsimony\""));
+    assert!(p_out.contains("\"from_stage\": null"));
+    assert!(p_out.contains("\"verification\": null"));
+
+    // 3. Stress-only mismatch reason in `verify` text & markdown (#10) and `-w -` (#12).
+    let greek_rules = manifest_dir.join("examples").join("pie_to_greek.phon");
+    let greek = greek_rules.to_str().expect("utf8 path");
+    let stress_tsv = "id\tproto\tdoric\nregion\tkʰˈoːraː\tkʰoːrˈaː\n";
+
+    let stress_text = run_cli(
+        &["verify", greek, "-", "--from-stage", "proto_greek"],
+        Some(stress_tsv),
+    );
+    assert!(stress_text.status.success());
+    assert!(stdout_str(&stress_text).contains("(stress mismatch, distance: 0)"));
+
+    let stress_md = run_cli(
+        &[
+            "verify",
+            greek,
+            "-",
+            "--from-stage",
+            "proto_greek",
+            "-f",
+            "markdown",
+        ],
+        Some(stress_tsv),
+    );
+    assert!(stress_md.status.success());
+    assert!(
+        stdout_str(&stress_md).contains("| doric | kʰˈoːraː | kʰoːrˈaː | stress mismatch | 0 |")
+    );
+
+    let stdin_dash_words = run_cli(
+        &["run", rules, "--stage", "spanish", "-w", "-"],
+        Some("vˈiːtam\n"),
+    );
+    assert!(
+        stdin_dash_words.status.success(),
+        "stderr: {}",
+        stderr_str(&stdin_dash_words)
+    );
+    assert_eq!(stdout_str(&stdin_dash_words), "vˈiːtam -> vˈida\n");
+
+    // 4. Error exit codes for `reconstruct`.
+    let unlabeled_guided = run_cli(&["reconstruct", rules, "vˈiə", "vˈita"], None);
+    assert_eq!(unlabeled_guided.status.code(), Some(1));
+    assert!(stderr_str(&unlabeled_guided).contains("STAGE=WORD"));
+
+    let bad_top = run_cli(
+        &[
+            "reconstruct",
+            rules,
+            "--top",
+            "0",
+            "french=vˈiə",
+            "italian=vˈita",
+        ],
+        None,
+    );
+    assert_eq!(bad_top.status.code(), Some(1));
+    assert!(stderr_str(&bad_top).contains("--top"));
+
+    let from_with_no_rules = run_cli(
+        &[
+            "reconstruct",
+            rules,
+            "--no-rules",
+            "--from-stage",
+            "vulgar_latin",
+            "vˈiə",
+            "vˈita",
+        ],
+        None,
+    );
+    assert_eq!(from_with_no_rules.status.code(), Some(1));
+    assert!(stderr_str(&from_with_no_rules).contains("--from-stage"));
+}

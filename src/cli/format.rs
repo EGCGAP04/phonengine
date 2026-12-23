@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use phonengine::{
-    BatchVerification, CorrespondenceEntry, CorrespondenceTable, DerivationStep, MultiAlignment,
-    PairwiseAlignment, Segment, StageTrace, Word,
+    BatchReconstruction, BatchVerification, CorrespondenceEntry, CorrespondenceTable,
+    DerivationStep, MultiAlignment, PairwiseAlignment, Segment, StageTrace, Word,
 };
 
 use super::args::OutputFormat;
@@ -199,6 +199,327 @@ pub fn format_verify(
     }
 }
 
+/// Formats a [`BatchReconstruction`] report in the requested [`OutputFormat`].
+#[must_use]
+pub fn format_reconstruct(
+    guided: bool,
+    from_stage: Option<&str>,
+    ignore_stress: bool,
+    batch: &BatchReconstruction,
+    spaced: bool,
+    format: OutputFormat,
+) -> String {
+    match format {
+        OutputFormat::Text => format_reconstruct_text(guided, batch, spaced),
+        OutputFormat::Markdown => format_reconstruct_markdown(guided, batch, spaced),
+        OutputFormat::Json => {
+            format_reconstruct_json(guided, from_stage, ignore_stress, batch, spaced)
+        }
+    }
+}
+
+fn format_reconstruct_text(guided: bool, batch: &BatchReconstruction, spaced: bool) -> String {
+    let mut out = String::new();
+    for (idx, res) in batch.results.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if guided {
+            let from = res.from_stage.as_deref().unwrap_or("");
+            let _ = writeln!(
+                out,
+                "{} (mode: guided, from: {from}, alignment cost: {})",
+                res.cognate_id,
+                res.alignment.cost()
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{} (mode: parsimony, alignment cost: {})",
+                res.cognate_id,
+                res.alignment.cost()
+            );
+        }
+
+        if res.candidates.is_empty() {
+            out.push_str("  (no valid candidates)\n");
+        } else {
+            for (c_idx, cand) in res.candidates.iter().enumerate() {
+                let rank = c_idx + 1;
+                let proto = format_word(&cand.proto, spaced);
+                if let Some(ref ver) = cand.verification {
+                    let refined_tag = if cand.refined { ", refined" } else { "" };
+                    let _ = writeln!(
+                        out,
+                        "  {rank}. *{proto} (distance: {}, matched: {}/{}, parsimony: {}{refined_tag})",
+                        ver.total_distance, ver.matched_count, ver.total_count, cand.parsimony_cost
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  {rank}. *{proto} (parsimony: {})",
+                        cand.parsimony_cost
+                    );
+                }
+            }
+        }
+
+        if res.discarded_candidates > 0 {
+            let _ = writeln!(
+                out,
+                "  (discarded {} candidates due to derivation errors)",
+                res.discarded_candidates
+            );
+        }
+    }
+
+    if !batch.results.is_empty() {
+        out.push('\n');
+    }
+    if guided {
+        let _ = writeln!(
+            out,
+            "Summary: {}/{} exact matches, total distance: {}",
+            batch.exact_matches, batch.total_sets, batch.total_distance
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Summary: {} cognate sets reconstructed, total parsimony cost: {}",
+            batch.total_sets, batch.total_distance
+        );
+    }
+    out
+}
+
+fn format_reconstruct_markdown(guided: bool, batch: &BatchReconstruction, spaced: bool) -> String {
+    let mut out = String::new();
+    for res in &batch.results {
+        if guided {
+            let from = res.from_stage.as_deref().unwrap_or("");
+            let _ = writeln!(
+                out,
+                "## {} (mode: guided, from: {from}, alignment cost: {})\n",
+                res.cognate_id,
+                res.alignment.cost()
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "## {} (mode: parsimony, alignment cost: {})\n",
+                res.cognate_id,
+                res.alignment.cost()
+            );
+        }
+
+        if res.candidates.is_empty() {
+            out.push_str("_No valid candidates._\n\n");
+            continue;
+        }
+
+        if guided {
+            out.push_str(
+                "| Rank | Proto | Distance | Matched | Parsimony | Refined |\n| --- | --- | --- | --- | --- | --- |\n",
+            );
+            for (c_idx, cand) in res.candidates.iter().enumerate() {
+                let rank = c_idx + 1;
+                let proto = escape_markdown_cell(&format_word(&cand.proto, spaced));
+                let refined = if cand.refined { "yes" } else { "no" };
+                if let Some(ref ver) = cand.verification {
+                    let _ = writeln!(
+                        out,
+                        "| {rank} | *{proto} | {} | {}/{} | {} | {refined} |",
+                        ver.total_distance, ver.matched_count, ver.total_count, cand.parsimony_cost
+                    );
+                }
+            }
+        } else {
+            out.push_str("| Rank | Proto | Parsimony |\n| --- | --- | --- |\n");
+            for (c_idx, cand) in res.candidates.iter().enumerate() {
+                let rank = c_idx + 1;
+                let proto = escape_markdown_cell(&format_word(&cand.proto, spaced));
+                let _ = writeln!(out, "| {rank} | *{proto} | {} |", cand.parsimony_cost);
+            }
+        }
+        out.push('\n');
+    }
+
+    out.push_str("## Summary\n\n| Metric | Value |\n| --- | --- |\n");
+    if guided {
+        let _ = writeln!(
+            out,
+            "| Exact matches | {}/{} |",
+            batch.exact_matches, batch.total_sets
+        );
+        let _ = writeln!(out, "| Total distance | {} |", batch.total_distance);
+    } else {
+        let _ = writeln!(out, "| Cognate sets | {} |", batch.total_sets);
+        let _ = writeln!(out, "| Total parsimony cost | {} |", batch.total_distance);
+    }
+    out
+}
+
+fn format_reconstruct_json(
+    guided: bool,
+    from_stage: Option<&str>,
+    ignore_stress: bool,
+    batch: &BatchReconstruction,
+    spaced: bool,
+) -> String {
+    let mut out = String::from("{\n");
+    push_indent(&mut out, 1);
+    out.push_str("\"command\": \"reconstruct\",\n");
+    push_indent(&mut out, 1);
+    let mode = if guided { "guided" } else { "parsimony" };
+    let _ = writeln!(out, "\"mode\": \"{mode}\",");
+    push_indent(&mut out, 1);
+    out.push_str("\"from_stage\": ");
+    push_json_opt_str(&mut out, from_stage);
+    out.push_str(",\n");
+    push_indent(&mut out, 1);
+    let _ = writeln!(out, "\"ignore_stress\": {ignore_stress},");
+    push_indent(&mut out, 1);
+    out.push_str("\"summary\": {\n");
+    push_indent(&mut out, 2);
+    let _ = writeln!(out, "\"total_sets\": {},", batch.total_sets);
+    push_indent(&mut out, 2);
+    let _ = writeln!(out, "\"exact_matches\": {},", batch.exact_matches);
+    push_indent(&mut out, 2);
+    let _ = writeln!(out, "\"total_distance\": {}", batch.total_distance);
+    push_indent(&mut out, 1);
+    out.push_str("},\n");
+    push_indent(&mut out, 1);
+
+    if batch.results.is_empty() {
+        out.push_str("\"results\": []\n}\n");
+        return out;
+    }
+
+    out.push_str("\"results\": [\n");
+    for (r_idx, res) in batch.results.iter().enumerate() {
+        push_indent(&mut out, 2);
+        out.push_str("{\n");
+        push_indent(&mut out, 3);
+        out.push_str("\"id\": ");
+        push_json_str(&mut out, &res.cognate_id);
+        out.push_str(",\n");
+        push_indent(&mut out, 3);
+        out.push_str("\"from_stage\": ");
+        push_json_opt_str(&mut out, res.from_stage.as_deref());
+        out.push_str(",\n");
+        push_indent(&mut out, 3);
+        let _ = writeln!(out, "\"alignment_cost\": {},", res.alignment.cost());
+        push_indent(&mut out, 3);
+        let _ = writeln!(
+            out,
+            "\"discarded_candidates\": {},",
+            res.discarded_candidates
+        );
+        push_indent(&mut out, 3);
+        if res.candidates.is_empty() {
+            out.push_str("\"candidates\": []\n");
+        } else {
+            out.push_str("\"candidates\": [\n");
+            for (c_idx, cand) in res.candidates.iter().enumerate() {
+                push_indent(&mut out, 4);
+                out.push_str("{\n");
+                push_indent(&mut out, 5);
+                let _ = writeln!(out, "\"rank\": {},", c_idx + 1);
+                push_indent(&mut out, 5);
+                out.push_str("\"proto\": ");
+                push_json_str(&mut out, &format_word(&cand.proto, spaced));
+                out.push_str(",\n");
+                push_indent(&mut out, 5);
+                let _ = writeln!(out, "\"parsimony_cost\": {},", cand.parsimony_cost);
+                push_indent(&mut out, 5);
+                let _ = writeln!(out, "\"refined\": {},", cand.refined);
+                push_indent(&mut out, 5);
+                if let Some(ref ver) = cand.verification {
+                    out.push_str("\"verification\": {\n");
+                    push_indent(&mut out, 6);
+                    let _ = writeln!(out, "\"all_matched\": {},", ver.all_matched());
+                    push_indent(&mut out, 6);
+                    let _ = writeln!(out, "\"matched_count\": {},", ver.matched_count);
+                    push_indent(&mut out, 6);
+                    let _ = writeln!(out, "\"total_count\": {},", ver.total_count);
+                    push_indent(&mut out, 6);
+                    let _ = writeln!(out, "\"total_distance\": {},", ver.total_distance);
+                    push_indent(&mut out, 6);
+                    if ver.comparisons.is_empty() {
+                        out.push_str("\"comparisons\": {}\n");
+                    } else {
+                        out.push_str("\"comparisons\": {\n");
+                        let cmp_len = ver.comparisons.len();
+                        for (s_idx, (stage_id, cmp)) in ver.comparisons.iter().enumerate() {
+                            push_indent(&mut out, 7);
+                            push_json_str(&mut out, stage_id);
+                            out.push_str(": {\n");
+                            push_indent(&mut out, 8);
+                            out.push_str("\"predicted\": ");
+                            push_json_str(&mut out, &format_word(&cmp.predicted, spaced));
+                            out.push_str(",\n");
+                            push_indent(&mut out, 8);
+                            out.push_str("\"attested\": ");
+                            push_json_str(&mut out, &format_word(&cmp.attested, spaced));
+                            out.push_str(",\n");
+                            push_indent(&mut out, 8);
+                            let _ = writeln!(out, "\"exact_match\": {},", cmp.exact_match);
+                            push_indent(&mut out, 8);
+                            let _ = writeln!(out, "\"segmental_match\": {},", cmp.segmental_match);
+                            push_indent(&mut out, 8);
+                            let _ = writeln!(out, "\"distance\": {}", cmp.distance);
+                            push_indent(&mut out, 7);
+                            out.push('}');
+                            if s_idx + 1 < cmp_len {
+                                out.push(',');
+                            }
+                            out.push('\n');
+                        }
+                        push_indent(&mut out, 6);
+                        out.push_str("}\n");
+                    }
+                    push_indent(&mut out, 5);
+                    out.push_str("}\n");
+                } else {
+                    out.push_str("\"verification\": null\n");
+                }
+                push_indent(&mut out, 4);
+                out.push('}');
+                if c_idx + 1 < res.candidates.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            push_indent(&mut out, 3);
+            out.push_str("]\n");
+        }
+        push_indent(&mut out, 2);
+        out.push('}');
+        if r_idx + 1 < batch.results.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    push_indent(&mut out, 1);
+    out.push_str("]\n}\n");
+    out
+}
+
+const fn is_combining_mark(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    )
+}
+
+fn display_width(text: &str) -> usize {
+    text.chars().filter(|&ch| !is_combining_mark(ch)).count()
+}
+
 fn format_segment_opt(segment: Option<&Segment>) -> Option<String> {
     segment.map(|seg| {
         let mut cell = String::new();
@@ -240,7 +561,7 @@ fn format_align_text(alignments: &[MultiAlignment]) -> String {
         let mut widths = vec![0_usize; 1 + col_count];
         for row in &rows {
             for (c_idx, cell) in row.iter().enumerate() {
-                widths[c_idx] = widths[c_idx].max(cell.chars().count());
+                widths[c_idx] = widths[c_idx].max(display_width(cell));
             }
         }
         for row in &rows {
@@ -377,10 +698,10 @@ fn format_correspondences_text(table: &CorrespondenceTable) -> String {
         rows.push(cells);
     }
 
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count().max(3)).collect();
+    let mut widths: Vec<usize> = headers.iter().map(|h| display_width(h).max(3)).collect();
     for row in &rows {
         for (idx, cell) in row.iter().enumerate() {
-            widths[idx] = widths[idx].max(cell.chars().count());
+            widths[idx] = widths[idx].max(display_width(cell));
         }
     }
 
@@ -533,7 +854,7 @@ fn append_pairwise_alignment_text(out: &mut String, alignment: &PairwiseAlignmen
     let widths: Vec<usize> = pred_row
         .iter()
         .zip(att_row.iter())
-        .map(|(a, b)| a.chars().count().max(b.chars().count()))
+        .map(|(a, b)| display_width(a).max(display_width(b)))
         .collect();
 
     out.push_str("    ");
@@ -566,6 +887,13 @@ fn format_verify_text(batch: &BatchVerification, spaced: bool) -> String {
             let att = format_word(&cmp.attested, spaced);
             if cmp.exact_match {
                 let _ = writeln!(out, "  {stage_id}: {pred} == {att} [ok]");
+            } else if cmp.segmental_match {
+                let _ = writeln!(
+                    out,
+                    "  {stage_id}: predicted {pred} != attested {att} (stress mismatch, distance: {})",
+                    cmp.distance
+                );
+                append_pairwise_alignment_text(&mut out, &cmp.alignment);
             } else {
                 let _ = writeln!(
                     out,
@@ -607,7 +935,13 @@ fn format_verify_markdown(batch: &BatchVerification, spaced: bool) -> String {
         for (stage_id, cmp) in &res.comparisons {
             let pred = escape_markdown_cell(&format_word(&cmp.predicted, spaced));
             let att = escape_markdown_cell(&format_word(&cmp.attested, spaced));
-            let matched = if cmp.exact_match { "yes" } else { "no" };
+            let matched = if cmp.exact_match {
+                "ok"
+            } else if cmp.segmental_match {
+                "stress mismatch"
+            } else {
+                "mismatch"
+            };
             let _ = writeln!(
                 out,
                 "| {} | {pred} | {att} | {matched} | {} |",
@@ -898,20 +1232,20 @@ fn format_compare_text(stages: &[String], rows: &[CompareRow]) -> String {
     let mut widths = Vec::with_capacity(1 + stages.len());
     widths.push(
         rows.iter()
-            .map(|r| r.input.chars().count())
+            .map(|r| display_width(&r.input))
             .max()
             .unwrap_or(0)
-            .max("Input".chars().count())
+            .max(display_width("Input"))
             .max(3),
     );
     for (idx, stage_id) in stages.iter().enumerate() {
         let max_cell = rows
             .iter()
             .filter_map(|r| r.outcomes.get(idx))
-            .map(|s| s.chars().count())
+            .map(|s| display_width(s))
             .max()
             .unwrap_or(0);
-        widths.push(max_cell.max(stage_id.chars().count()).max(3));
+        widths.push(max_cell.max(display_width(stage_id)).max(3));
     }
 
     let mut out = String::new();
@@ -945,8 +1279,8 @@ fn append_aligned_row(out: &mut String, cells: &[&str], widths: &[usize]) {
         }
         line.push_str(cell);
         if idx + 1 < cells.len() {
-            let char_len = cell.chars().count();
-            for _ in char_len..*width {
+            let visual_len = display_width(cell);
+            for _ in visual_len..*width {
                 line.push(' ');
             }
         }
@@ -1648,12 +1982,69 @@ mod tests {
         );
         let verify_md = format_verify("root", false, &batch, false, OutputFormat::Markdown);
         assert!(verify_md.contains("## life — *vˈita (from: root)"));
-        assert!(verify_md.contains("| es | vˈida | vˈita | no | 2 |"));
+        assert!(verify_md.contains("| es | vˈida | vˈita | mismatch | 2 |"));
         assert!(verify_md.contains("## Summary"));
         let verify_json = format_verify("root", false, &batch, false, OutputFormat::Json);
         assert!(verify_json.contains("\"command\": \"verify\""));
         assert!(verify_json.contains("\"all_matched\": false"));
         assert!(verify_json.contains("\"distance\": 2"));
+
+        // Stress-only mismatch is explicitly labeled in text and markdown.
+        let stress_hyp = ProtoHypothesis::new(
+            "stress",
+            Word::from_spaced("v ˈi d a", &inv)?,
+            None,
+            BTreeMap::from([("es".to_owned(), Word::from_spaced("v i d ˈa", &inv)?)]),
+        )?;
+        let stress_batch =
+            verify_proto_batch(&tree, &inv, &[stress_hyp], &VerifyConfig::default())?;
+        let stress_text = format_verify("root", false, &stress_batch, false, OutputFormat::Text);
+        assert!(stress_text.contains("(stress mismatch, distance: 0)"));
+        let stress_md = format_verify("root", false, &stress_batch, false, OutputFormat::Markdown);
+        assert!(stress_md.contains("| es | vˈida | vidˈa | stress mismatch | 0 |"));
+
+        // Combining diacritics (`n\u{0325}`, `r\u{0325}`) do not skew text table widths.
+        assert_eq!(display_width("n\u{0325}a"), 2);
+        let comb_rows = vec![
+            CompareRow {
+                input: "n\u{0325}a".to_owned(),
+                outcomes: vec!["a".to_owned()],
+            },
+            CompareRow {
+                input: "ba".to_owned(),
+                outcomes: vec!["a".to_owned()],
+            },
+        ];
+        let comb_table = format_compare(&["out".to_owned()], &comb_rows, OutputFormat::Text);
+        assert_eq!(
+            comb_table,
+            "Input  out\n-----  ---\nn\u{0325}a     a\nba     a\n"
+        );
+
+        // `format_reconstruct` covers guided and parsimony modes across all 3 formats.
+        let rec_batch = phonengine::reconstruct_batch_parsimony(
+            std::slice::from_ref(&set),
+            &inv,
+            &phonengine::ReconstructConfig::default(),
+        )?;
+        let rec_text =
+            format_reconstruct(false, None, false, &rec_batch, false, OutputFormat::Text);
+        assert!(rec_text.contains("life (mode: parsimony, alignment cost: 30)"));
+        assert!(rec_text.contains("Summary: 1 cognate sets reconstructed"));
+        let rec_md = format_reconstruct(
+            false,
+            None,
+            false,
+            &rec_batch,
+            false,
+            OutputFormat::Markdown,
+        );
+        assert!(rec_md.contains("| Rank | Proto | Parsimony |"));
+        let rec_json =
+            format_reconstruct(false, None, false, &rec_batch, false, OutputFormat::Json);
+        assert!(rec_json.contains("\"command\": \"reconstruct\""));
+        assert!(rec_json.contains("\"mode\": \"parsimony\""));
+        assert!(rec_json.contains("\"verification\": null"));
         Ok(())
     }
 }

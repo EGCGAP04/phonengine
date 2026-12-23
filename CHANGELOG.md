@@ -12,6 +12,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `MAX_RULE_VARIABLES` (`8`) and `RuleError::TooManyVariables` in `src/engine/` to cap worst-case α-variable binding states in optional and Kleene contexts.
 - `DialectTree::derive_stages` and `EngineError::StageNotDescendant` in `src/engine/dialect.rs` unifying internal tree traversal with `derive_tree` and `derive_from_stage`, and updated `verify_proto` to derive only ancestor paths of attested stages.
 - `std`-only automated proto-form reconstruction in `src/comparative/reconstruct.rs` (`ReconstructConfig`, `ColumnCandidate`, `ColumnReconstruction`, `ReconstructedCandidate`, `ProtoReconstruction`, `BatchReconstruction`, `reconstruct_parsimony`, `reconstruct_guided`, `reconstruct_batch_parsimony`, `reconstruct_batch_guided`, plus `ComparativeError::EmptyInventory` and `ComparativeError::InvalidReconstructConfig`), re-exported from `src/lib.rs`, with unit tests and integration tests against the Romance and Greek historical grammars in `tests/comparative.rs`.
+- CLI `reconstruct` subcommand in `src/cli/` supporting guided `DialectTree` reconstruction and tree-agnostic `--no-rules` parsimony, both TSV tables (`-c`/`--cognates` or `stdin`) and positional forms (`STAGE=WORD` or unlabeled), `--from-stage`, `--top`, `--no-refine`, `--ignore-stress`, `--spaced`, deterministic `text`/`markdown`/`json` export, `CliError` extensions, end-to-end tests in `tests/cli.rs`, and updated `README.md` usage examples.
+
+### Changed
+
+- Updated `compare` to derive only ancestor paths of the selected stages via `DialectTree::derive_stages` so broken unrequested branches do not abort comparison (#7).
+- Zero-padded unlabeled positional variety labels (`w01`..`w10`) in `align` and parsimony `reconstruct` to preserve numeric ordering in `BTreeMap` (#9).
+- Surfaced explicit `stress mismatch` status in `verify` `text` and `markdown` outputs when predicted and attested forms match segmentally but differ in prosodic stress (#10).
+- Ignored zero-width combining diacritics when measuring visual column widths in aligned `text` tables (`compare`, `align`, `correspondences`, `verify`) (#11).
+- Supported `-w -` / `--words -` for reading words from `stdin` (with `CliError::StdinConflict` checks), handled `ErrorKind::BrokenPipe` on `stdout` cleanly with exit code `0`, and deduplicated `stdin`/file source reading helpers in `src/cli/mod.rs` (#12).
 
 ## [0.3.0] - 2026-12-23
 

@@ -38,7 +38,7 @@ pub struct CommonArgs {
     #[arg(conflicts_with = "words_file")]
     pub words: Vec<String>,
 
-    /// Read one input word per line from a UTF-8 file.
+    /// Read one input word per line from a UTF-8 file (or '-' for stdin).
     #[arg(short = 'w', long = "words", value_name = "PATH")]
     pub words_file: Option<PathBuf>,
 
@@ -56,7 +56,7 @@ pub struct CommonArgs {
 }
 
 /// Shared word-parsing and export options for comparative subcommands (`align`,
-/// `correspondences`, `verify`).
+/// `correspondences`, `verify`, `reconstruct`).
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct ExportArgs {
     /// Parse inputs and format outputs as space-separated segments.
@@ -180,6 +180,52 @@ pub enum Command {
         /// Exit with code 1 after writing the report if any hypothesis mismatches.
         #[arg(long)]
         check: bool,
+
+        /// Word-parsing and output export options.
+        #[command(flatten)]
+        export: ExportArgs,
+    },
+
+    /// Reconstruct candidate proto-forms from cognate sets.
+    ///
+    /// When `<RULES>` defines a dialect tree and `--no-rules` is not set, runs guided
+    /// reconstruction using exact integer Sankoff parsimony, beam search, `DialectTree`
+    /// verification, and optional local refinement. Otherwise runs tree-agnostic feature-distance
+    /// parsimony using the segment inventory.
+    ///
+    /// Pass 2+ positional forms (`STAGE=WORD` required in guided mode; `WORD` or `VARIETY=WORD` in
+    /// parsimony mode) or a UTF-8 TSV cognates table via `--cognates` / stdin.
+    Reconstruct {
+        /// Path to the DSL rules file (or '-' for stdin).
+        rules: PathBuf,
+
+        /// Positional forms (`STAGE=WORD` in guided mode; `WORD` or `VARIETY=WORD` with `--no-rules`).
+        #[arg(conflicts_with = "cognates")]
+        forms: Vec<String>,
+
+        /// Path to a UTF-8 TSV table of cognate sets (`id\tvar1\tvar2...`, or '-' for stdin).
+        #[arg(short = 'c', long = "cognates", value_name = "PATH")]
+        cognates: Option<PathBuf>,
+
+        /// Ancestor stage ID to reconstruct in guided mode (defaults to tree root).
+        #[arg(long = "from-stage", value_name = "STAGE_ID")]
+        from_stage: Option<String>,
+
+        /// Maximum number of ranked proto-form candidates returned per cognate set.
+        #[arg(long = "top", value_name = "N", default_value_t = 5)]
+        top: usize,
+
+        /// Force tree-agnostic parsimony reconstruction using only the segment inventory.
+        #[arg(long = "no-rules")]
+        no_rules: bool,
+
+        /// Disable bounded local refinement in guided reconstruction.
+        #[arg(long = "no-refine")]
+        no_refine: bool,
+
+        /// Ignore prosodic stress mismatches during guided verification and ranking.
+        #[arg(long = "ignore-stress")]
+        ignore_stress: bool,
 
         /// Word-parsing and output export options.
         #[command(flatten)]
@@ -416,6 +462,51 @@ mod tests {
                 },
             }
         );
+
+        let reconstruct = Cli::try_parse_from([
+            "phonengine",
+            "reconstruct",
+            "romance.phon",
+            "--from-stage",
+            "western_romance",
+            "--top",
+            "3",
+            "--no-refine",
+            "--ignore-stress",
+            "-f",
+            "json",
+            "french=pjˈɛrə",
+            "spanish=pjˈedra",
+        ])?;
+        assert_eq!(
+            reconstruct.command,
+            Command::Reconstruct {
+                rules: PathBuf::from("romance.phon"),
+                forms: vec!["french=pjˈɛrə".to_owned(), "spanish=pjˈedra".to_owned()],
+                cognates: None,
+                from_stage: Some("western_romance".to_owned()),
+                top: 3,
+                no_rules: false,
+                no_refine: true,
+                ignore_stress: true,
+                export: ExportArgs {
+                    spaced: false,
+                    format: OutputFormat::Json,
+                    output: None,
+                },
+            }
+        );
+
+        let reconstruct_conflict = Cli::try_parse_from([
+            "phonengine",
+            "reconstruct",
+            "romance.phon",
+            "--cognates",
+            "cog.tsv",
+            "french=vˈiə",
+            "italian=vˈita",
+        ]);
+        assert!(reconstruct_conflict.is_err());
         Ok(())
     }
 }
