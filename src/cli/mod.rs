@@ -1,4 +1,5 @@
-//! Command-line driver for PhonEngine (`run`, `trace`, `compare`, `align`, `correspondences`, `verify`).
+//! Command-line driver for PhonEngine (`run`, `trace`, `compare`, `align`, `correspondences`,
+//! `verify`, `reconstruct`).
 
 pub mod args;
 pub mod error;
@@ -14,16 +15,17 @@ use std::process::ExitCode;
 use clap::Parser;
 use phonengine::{
     CognateSet, CorrespondenceConfig, DialectTree, DistanceWeights, Inventory, Program,
-    ProtoHypothesis, VerifyConfig, Word, align_cognates, derive, extract_correspondences,
-    parse_program, tokenize_word, verify_proto_batch,
+    ProtoHypothesis, ReconstructConfig, VerifyConfig, Word, align_cognates, derive,
+    extract_correspondences, parse_program, reconstruct_batch_guided, reconstruct_batch_parsimony,
+    tokenize_word, verify_proto_batch,
 };
 
 use args::{Cli, Command, CommonArgs, ExportArgs};
 use error::CliError;
 use format::{
     CompareRow, FlatTraceRow, RunRow, StagedTraceRow, TraceOutput, build_stage_rows,
-    build_step_rows, format_align, format_compare, format_correspondences, format_run,
-    format_trace, format_verify, format_word,
+    build_step_rows, format_align, format_compare, format_correspondences, format_reconstruct,
+    format_run, format_trace, format_verify, format_word,
 };
 
 enum ExecutionTarget<'a> {
@@ -68,13 +70,22 @@ pub fn execute<R: BufRead, W: Write>(
         | Command::Compare { common, .. } => (
             common.rules.as_path(),
             common.output.as_deref(),
-            is_stdin_path(&common.rules) && common.words.is_empty() && common.words_file.is_none(),
+            is_stdin_path(&common.rules)
+                && common.words.is_empty()
+                && common.words_file.as_deref().is_none_or(is_stdin_path),
         ),
         Command::Align {
             rules,
             forms,
             cognates,
             export,
+        }
+        | Command::Reconstruct {
+            rules,
+            forms,
+            cognates,
+            export,
+            ..
         } => (
             rules.as_path(),
             export.output.as_deref(),
@@ -108,7 +119,7 @@ pub fn execute<R: BufRead, W: Write>(
         return Err(CliError::StdinConflict);
     }
 
-    let rules_src = read_rules(rules_path, stdin)?;
+    let (_, rules_src) = read_source(rules_path, stdin)?;
     let program = parse_program(&rules_src)?;
     if program.inventory.is_empty() {
         return Err(CliError::EmptyInventory);
@@ -162,6 +173,31 @@ pub fn execute<R: BufRead, W: Write>(
             export,
             stdin,
         )?,
+        Command::Reconstruct {
+            forms,
+            cognates,
+            from_stage,
+            top,
+            no_rules,
+            no_refine,
+            ignore_stress,
+            export,
+            ..
+        } => (
+            reconstruct_command(
+                &program,
+                forms,
+                cognates.as_deref(),
+                from_stage.as_deref(),
+                *top,
+                *no_rules,
+                *no_refine,
+                *ignore_stress,
+                export,
+                stdin,
+            )?,
+            ExitCode::SUCCESS,
+        ),
     };
 
     write_output(output_path, &rendered, stdout)?;
@@ -314,9 +350,10 @@ fn compare_command<R: BufRead>(
     let words = parse_words(&raw_words, program, common.spaced)?;
     let mut rows = Vec::with_capacity(words.len());
 
+    let selected_refs: Vec<&str> = selected_stages.iter().map(String::as_str).collect();
     for (raw, word) in raw_words.iter().zip(words.iter()) {
         let tree_derivation = tree
-            .derive_tree(word, &program.inventory)
+            .derive_stages(word, None, &selected_refs, &program.inventory)
             .map_err(|source| CliError::Engine {
                 word: raw.clone(),
                 source,
@@ -345,23 +382,14 @@ fn align_command<R: BufRead>(
     stdin: &mut R,
 ) -> Result<String, CliError> {
     let weights = DistanceWeights::default();
-    let sets = if !forms.is_empty() {
-        vec![parse_positional_align_forms(
-            forms,
-            &program.inventory,
-            export.spaced,
-        )?]
-    } else {
-        let (source_name, contents) = match cognates_path {
-            Some(path) if !is_stdin_path(path) => (
-                path.display().to_string(),
-                fs::read_to_string(path)
-                    .map_err(|err| CliError::io(path.display().to_string(), err))?,
-            ),
-            _ => ("stdin".to_owned(), read_stdin_string(stdin)?),
-        };
-        parse_cognates_tsv(&contents, &source_name, &program.inventory, export.spaced)?
-    };
+    let sets = load_cognate_sets(
+        forms,
+        cognates_path,
+        &program.inventory,
+        export.spaced,
+        PositionalCommand::Align,
+        stdin,
+    )?;
 
     let alignments: Vec<_> = sets
         .iter()
@@ -378,7 +406,7 @@ fn correspondences_command<R: BufRead>(
     export: &ExportArgs,
     stdin: &mut R,
 ) -> Result<String, CliError> {
-    let (source_name, contents) = read_table_source(cognates_path, stdin)?;
+    let (source_name, contents) = read_source(cognates_path, stdin)?;
     let sets = parse_cognates_tsv(&contents, &source_name, &program.inventory, export.spaced)?;
     let weights = DistanceWeights::default();
     let alignments: Vec<_> = sets
@@ -412,7 +440,7 @@ fn verify_command<R: BufRead>(
         return Err(CliError::UnknownStage(resolved_from.to_owned()));
     }
 
-    let (source_name, contents) = read_table_source(hypotheses_path, stdin)?;
+    let (source_name, contents) = read_source(hypotheses_path, stdin)?;
     let hypotheses = parse_hypotheses_tsv(
         &contents,
         &source_name,
@@ -442,6 +470,112 @@ fn verify_command<R: BufRead>(
     Ok((rendered, code))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_command<R: BufRead>(
+    program: &Program,
+    forms: &[String],
+    cognates_path: Option<&Path>,
+    from_stage: Option<&str>,
+    top: usize,
+    no_rules: bool,
+    no_refine: bool,
+    ignore_stress: bool,
+    export: &ExportArgs,
+    stdin: &mut R,
+) -> Result<String, CliError> {
+    if top == 0 {
+        return Err(CliError::InvalidReconstructInput(
+            "`--top` must be at least 1".to_owned(),
+        ));
+    }
+
+    let guided_tree = if no_rules {
+        None
+    } else {
+        program.dialect_tree.as_ref()
+    };
+
+    if from_stage.is_some() && guided_tree.is_none() {
+        return Err(CliError::ReconstructFromStageRequiresGuided);
+    }
+
+    let resolved_from = if let Some(tree) = guided_tree {
+        let stage_id = from_stage.unwrap_or_else(|| tree.root_id());
+        if tree.node(stage_id).is_none() {
+            return Err(CliError::UnknownStage(stage_id.to_owned()));
+        }
+        Some(stage_id)
+    } else {
+        None
+    };
+
+    let sets = load_cognate_sets(
+        forms,
+        cognates_path,
+        &program.inventory,
+        export.spaced,
+        PositionalCommand::Reconstruct {
+            require_labels: guided_tree.is_some(),
+        },
+        stdin,
+    )?;
+
+    let config = ReconstructConfig {
+        max_results: top,
+        refine: !no_refine,
+        ignore_stress,
+        ..ReconstructConfig::default()
+    };
+
+    if let Some(tree) = guided_tree {
+        let batch = reconstruct_batch_guided(&sets, tree, &program.inventory, from_stage, &config)?;
+        Ok(format_reconstruct(
+            true,
+            resolved_from,
+            ignore_stress,
+            &batch,
+            export.spaced,
+            export.format,
+        ))
+    } else {
+        let batch = reconstruct_batch_parsimony(&sets, &program.inventory, &config)?;
+        Ok(format_reconstruct(
+            false,
+            None,
+            false,
+            &batch,
+            export.spaced,
+            export.format,
+        ))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PositionalCommand {
+    Align,
+    Reconstruct { require_labels: bool },
+}
+
+fn load_cognate_sets<R: BufRead>(
+    forms: &[String],
+    cognates_path: Option<&Path>,
+    inventory: &Inventory,
+    spaced: bool,
+    mode: PositionalCommand,
+    stdin: &mut R,
+) -> Result<Vec<CognateSet>, CliError> {
+    if !forms.is_empty() {
+        return Ok(vec![parse_positional_forms(
+            forms, inventory, spaced, mode,
+        )?]);
+    }
+    let (source_name, contents) = match cognates_path {
+        Some(path) => read_source(path, stdin)?,
+        None => ("stdin".to_owned(), read_stdin_string(stdin)?),
+    };
+    parse_cognates_tsv(&contents, &source_name, inventory, spaced)
+}
+
 fn read_stdin_string<R: BufRead>(stdin: &mut R) -> Result<String, CliError> {
     let mut buf = String::new();
     stdin
@@ -450,7 +584,7 @@ fn read_stdin_string<R: BufRead>(stdin: &mut R) -> Result<String, CliError> {
     Ok(buf)
 }
 
-fn read_table_source<R: BufRead>(path: &Path, stdin: &mut R) -> Result<(String, String), CliError> {
+fn read_source<R: BufRead>(path: &Path, stdin: &mut R) -> Result<(String, String), CliError> {
     if is_stdin_path(path) {
         return Ok(("stdin".to_owned(), read_stdin_string(stdin)?));
     }
@@ -459,44 +593,65 @@ fn read_table_source<R: BufRead>(path: &Path, stdin: &mut R) -> Result<(String, 
     Ok((label, contents))
 }
 
-fn parse_positional_align_forms(
+fn unlabeled_variety_name(index: usize, total: usize) -> String {
+    let width = total.to_string().len();
+    format!("w{:0width$}", index + 1)
+}
+
+fn parse_positional_forms(
     forms: &[String],
     inventory: &Inventory,
     spaced: bool,
+    mode: PositionalCommand,
 ) -> Result<CognateSet, CliError> {
+    let invalid = |msg: String| match mode {
+        PositionalCommand::Align => CliError::InvalidAlignInput(msg),
+        PositionalCommand::Reconstruct { .. } => CliError::InvalidReconstructInput(msg),
+    };
+
     if forms.len() < 2 {
-        return Err(CliError::InsufficientAlignForms);
+        return Err(match mode {
+            PositionalCommand::Align => CliError::InsufficientAlignForms,
+            PositionalCommand::Reconstruct { .. } => CliError::InsufficientReconstructForms,
+        });
     }
 
     let labeled = forms[0].contains('=');
-    let mut map = BTreeMap::new();
+    if let PositionalCommand::Reconstruct {
+        require_labels: true,
+    } = mode
+        && !labeled
+    {
+        return Err(CliError::InvalidReconstructInput(
+            "guided reconstruction requires labeled `STAGE=WORD` forms (or pass `--no-rules` for parsimony mode)".to_owned(),
+        ));
+    }
 
+    let mut map = BTreeMap::new();
     for (idx, item) in forms.iter().enumerate() {
         if item.contains('=') != labeled {
-            return Err(CliError::InvalidAlignInput(
+            return Err(invalid(
                 "cannot mix labeled (`VARIETY=WORD`) and unlabeled forms".to_owned(),
             ));
         }
 
         let (variety, raw_word) = if labeled {
             let Some((left, right)) = item.split_once('=') else {
-                return Err(CliError::InvalidAlignInput(format!(
-                    "expected `VARIETY=WORD`, found {item:?}"
-                )));
+                return Err(invalid(format!("expected `VARIETY=WORD`, found {item:?}")));
             };
             let var = left.trim();
             if var.is_empty() {
-                return Err(CliError::InvalidAlignInput(format!(
+                return Err(invalid(format!(
                     "empty variety name before `=` in {item:?}"
                 )));
             }
             (var.to_owned(), right.trim())
         } else {
-            (format!("w{}", idx + 1), item.trim())
+            (unlabeled_variety_name(idx, forms.len()), item.trim())
         };
 
         if raw_word.is_empty() || raw_word == "-" {
-            return Err(CliError::InvalidAlignInput(format!(
+            return Err(invalid(format!(
                 "form for variety {variety:?} cannot be empty or \"-\""
             )));
         }
@@ -507,7 +662,11 @@ fn parse_positional_align_forms(
         }
     }
 
-    Ok(CognateSet::new("alignment", map)?)
+    let id = match mode {
+        PositionalCommand::Align => "alignment",
+        PositionalCommand::Reconstruct { .. } => "reconstruction",
+    };
+    Ok(CognateSet::new(id, map)?)
 }
 
 struct TsvTable<'a> {
@@ -770,32 +929,16 @@ fn resolve_compare_stages(
     Ok(selected)
 }
 
-fn read_rules<R: BufRead>(rules_path: &Path, stdin: &mut R) -> Result<String, CliError> {
-    if is_stdin_path(rules_path) {
-        let mut buf = String::new();
-        stdin
-            .read_to_string(&mut buf)
-            .map_err(|err| CliError::io("stdin", err))?;
-        return Ok(buf);
-    }
-    fs::read_to_string(rules_path)
-        .map_err(|err| CliError::io(rules_path.display().to_string(), err))
-}
-
 fn load_words<R: BufRead>(common: &CommonArgs, stdin: &mut R) -> Result<Vec<String>, CliError> {
     if !common.words.is_empty() {
         return Ok(common.words.clone());
     }
-    if let Some(path) = &common.words_file {
-        let contents = fs::read_to_string(path)
-            .map_err(|err| CliError::io(path.display().to_string(), err))?;
-        return Ok(parse_word_lines(&contents));
-    }
-    let mut buf = String::new();
-    stdin
-        .read_to_string(&mut buf)
-        .map_err(|err| CliError::io("stdin", err))?;
-    Ok(parse_word_lines(&buf))
+    let contents = if let Some(path) = &common.words_file {
+        read_source(path, stdin)?.1
+    } else {
+        read_stdin_string(stdin)?
+    };
+    Ok(parse_word_lines(&contents))
 }
 
 fn parse_word_lines(input: &str) -> Vec<String> {
@@ -842,10 +985,10 @@ fn write_output<W: Write>(
     if let Some(path) = output_path {
         fs::write(path, rendered.as_bytes())
             .map_err(|err| CliError::io(path.display().to_string(), err))?;
-    } else {
-        stdout
-            .write_all(rendered.as_bytes())
-            .map_err(|err| CliError::io("stdout", err))?;
+    } else if let Err(err) = stdout.write_all(rendered.as_bytes())
+        && err.kind() != io::ErrorKind::BrokenPipe
+    {
+        return Err(CliError::io("stdout", err));
     }
     Ok(())
 }
@@ -1309,6 +1452,201 @@ stage ionic "Ionic Greek" from proto_greek {
             );
         }
 
+        let _ = fs::remove_file(tree_path);
+    }
+
+    #[test]
+    fn execute_supports_reconstruct_and_deferred_cli_improvements() {
+        struct BrokenPipeWriter;
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let tree_path = write_temp_file("reconstruct_tree.phon", TREE_DSL);
+        let tree_arg = tree_path.to_str().expect("utf8 path");
+        let flat_path = write_temp_file("reconstruct_flat.phon", FLAT_DSL);
+        let flat_arg = flat_path.to_str().expect("utf8 path");
+
+        // 1. Guided positional reconstruct on dialect tree.
+        let mut stdout = Vec::new();
+        let rec_guided = Cli::try_parse_from([
+            "phonengine",
+            "reconstruct",
+            tree_arg,
+            "--top",
+            "2",
+            "attic=raːs",
+            "ionic=reːs",
+        ])
+        .expect("valid args");
+        assert_eq!(
+            execute(rec_guided, &mut Cursor::new(b""), &mut stdout).expect("guided ok"),
+            ExitCode::SUCCESS
+        );
+        let guided_out = String::from_utf8(stdout).expect("utf8");
+        assert!(guided_out.contains("reconstruction (mode: guided, from: pie"));
+        assert!(guided_out.contains("1. *raːs (distance: 0, matched: 2/2"));
+
+        // 2. Unlabeled positional forms rejected in guided mode, accepted with `--no-rules`.
+        let rec_unlabeled_err =
+            Cli::try_parse_from(["phonengine", "reconstruct", tree_arg, "raːs", "reːs"])
+                .expect("valid args");
+        assert!(matches!(
+            execute(rec_unlabeled_err, &mut Cursor::new(b""), &mut Vec::new()),
+            Err(CliError::InvalidReconstructInput(_))
+        ));
+
+        let mut stdout = Vec::new();
+        let rec_parsimony = Cli::try_parse_from([
+            "phonengine",
+            "reconstruct",
+            tree_arg,
+            "--no-rules",
+            "raːs",
+            "reːs",
+        ])
+        .expect("valid args");
+        assert_eq!(
+            execute(rec_parsimony, &mut Cursor::new(b""), &mut stdout).expect("parsimony ok"),
+            ExitCode::SUCCESS
+        );
+        assert!(
+            String::from_utf8(stdout)
+                .expect("utf8")
+                .contains("mode: parsimony")
+        );
+
+        // 3. `--from-stage` rejected with `--no-rules` and on flat rules; `--top 0` rejected.
+        let from_no_rules = Cli::try_parse_from([
+            "phonengine",
+            "reconstruct",
+            tree_arg,
+            "--no-rules",
+            "--from-stage",
+            "proto_greek",
+            "raːs",
+            "reːs",
+        ])
+        .expect("valid args");
+        assert!(matches!(
+            execute(from_no_rules, &mut Cursor::new(b""), &mut Vec::new()),
+            Err(CliError::ReconstructFromStageRequiresGuided)
+        ));
+
+        let from_flat = Cli::try_parse_from([
+            "phonengine",
+            "reconstruct",
+            flat_arg,
+            "--from-stage",
+            "root",
+            "vita",
+            "vida",
+        ])
+        .expect("valid args");
+        assert!(matches!(
+            execute(from_flat, &mut Cursor::new(b""), &mut Vec::new()),
+            Err(CliError::ReconstructFromStageRequiresGuided)
+        ));
+
+        let top_zero = Cli::try_parse_from([
+            "phonengine",
+            "reconstruct",
+            tree_arg,
+            "--top",
+            "0",
+            "attic=raːs",
+            "ionic=reːs",
+        ])
+        .expect("valid args");
+        assert!(matches!(
+            execute(top_zero, &mut Cursor::new(b""), &mut Vec::new()),
+            Err(CliError::InvalidReconstructInput(_))
+        ));
+
+        // 4. Zero-padded unlabeled variety IDs when >= 10 positional forms are passed to `align`.
+        let mut ten_args = vec!["phonengine", "align", tree_arg];
+        ten_args.extend(std::iter::repeat_n("tʰeːs", 10));
+        let mut stdout = Vec::new();
+        let align_ten = Cli::try_parse_from(ten_args).expect("valid args");
+        assert_eq!(
+            execute(align_ten, &mut Cursor::new(b""), &mut stdout).expect("align 10 ok"),
+            ExitCode::SUCCESS
+        );
+        let align_ten_out = String::from_utf8(stdout).expect("utf8");
+        let lines: Vec<&str> = align_ten_out.lines().collect();
+        assert!(lines[1].starts_with("w01 "));
+        assert!(lines[2].starts_with("w02 "));
+        assert!(lines[10].starts_with("w10 "));
+
+        // 5. `-w -` reads words from stdin and triggers StdinConflict if `<RULES>` is `-`.
+        let mut stdout = Vec::new();
+        let dash_words =
+            Cli::try_parse_from(["phonengine", "run", flat_arg, "-w", "-"]).expect("valid args");
+        assert_eq!(
+            execute(dash_words, &mut Cursor::new(b"vitam\n"), &mut stdout).expect("-w - ok"),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(String::from_utf8(stdout).expect("utf8"), "vitam -> vida\n");
+
+        let dash_conflict =
+            Cli::try_parse_from(["phonengine", "run", "-", "-w", "-"]).expect("valid args");
+        assert!(matches!(
+            execute(dash_conflict, &mut Cursor::new(b""), &mut Vec::new()),
+            Err(CliError::StdinConflict)
+        ));
+
+        // 6. `BrokenPipe` on stdout succeeds cleanly without error.
+        let pipe_cli =
+            Cli::try_parse_from(["phonengine", "run", flat_arg, "vitam"]).expect("valid args");
+        assert_eq!(
+            execute(pipe_cli, &mut Cursor::new(b""), &mut BrokenPipeWriter)
+                .expect("BrokenPipe must return Ok"),
+            ExitCode::SUCCESS
+        );
+
+        // 7. `compare --stages good` skips an unrequested broken sibling branch.
+        let partial_dsl = r#"
+segment a = [vowel, low, central]
+segment e = [vowel, mid-high, front]
+stage root {}
+stage good from root {
+  rule r1:
+    a > e
+}
+stage broken from root {
+  rule r_bad:
+    a > [+long]
+}
+"#;
+        let partial_path = write_temp_file("partial_compare.phon", partial_dsl);
+        let mut stdout = Vec::new();
+        let cmp_good = Cli::try_parse_from([
+            "phonengine",
+            "compare",
+            partial_path.to_str().expect("utf8 path"),
+            "--stages",
+            "good",
+            "a",
+        ])
+        .expect("valid args");
+        assert_eq!(
+            execute(cmp_good, &mut Cursor::new(b""), &mut stdout)
+                .expect("partial compare should skip broken branch"),
+            ExitCode::SUCCESS
+        );
+        assert!(
+            String::from_utf8(stdout)
+                .expect("utf8")
+                .contains("a      e")
+        );
+
+        let _ = fs::remove_file(partial_path);
+        let _ = fs::remove_file(flat_path);
         let _ = fs::remove_file(tree_path);
     }
 }

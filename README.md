@@ -42,13 +42,18 @@ cargo run -- correspondences examples/latin_to_romance.phon tests/fixtures/roman
 
 # Verify proto-form hypotheses against a dialect tree
 cargo run -- verify examples/pie_to_greek.phon tests/fixtures/greek_hypotheses.tsv --check
+
+# Reconstruct candidate proto-forms (guided by dialect tree or tree-agnostic with --no-rules)
+cargo run -- reconstruct examples/latin_to_romance.phon --cognates tests/fixtures/romance_cognates.tsv
+cargo run -- reconstruct examples/latin_to_romance.phon --from-stage western_romance french=pjˈɛrə spanish=pjˈedra
+cargo run -- reconstruct examples/latin_to_romance.phon --no-rules vˈiə vˈita vˈida
 ```
 
 ### Comparative TSV table formats
 
-`align --cognates`, `correspondences`, and `verify` read UTF-8 tab-separated (`.tsv`) tables (or `-` for `stdin`). A leading UTF-8 BOM is stripped, blank lines and `#`/`//` comment lines are ignored, every table must contain a header and at least one data row, and row IDs must be non-empty and unique:
+`align --cognates`, `correspondences`, `verify`, and `reconstruct --cognates` read UTF-8 tab-separated (`.tsv`) tables (or `-` for `stdin`). A leading UTF-8 BOM is stripped, blank lines and `#`/`//` comment lines are ignored, every table must contain a header and at least one data row, and row IDs must be non-empty and unique:
 
-- **Cognates table** (`align --cognates`, `correspondences`): header `id<TAB><var1><TAB><var2>[<TAB><var3>...]`. Every variety cell must be non-empty and not `-` (missing lexical items are rejected rather than treated as phonological elision).
+- **Cognates table** (`align --cognates`, `correspondences`, `reconstruct --cognates`): header `id<TAB><var1><TAB><var2>[<TAB><var3>...]`. Every variety cell must be non-empty and not `-` (missing lexical items are rejected rather than treated as phonological elision).
   ```tsv
   id	french	italian	spanish
   life	vˈiə	vˈita	vˈida

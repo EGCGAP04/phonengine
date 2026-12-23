@@ -49,6 +49,8 @@ pub enum CliError {
     CompareRequiresDialectTree,
     /// `verify` was invoked on a flat rule program without `stage` blocks.
     VerifyRequiresDialectTree,
+    /// `--from-stage` in `reconstruct` was combined with `--no-rules` or a flat rule program.
+    ReconstructFromStageRequiresGuided,
     /// `--stages` listed the same stage identifier more than once.
     DuplicateStageSelection(String),
     /// A requested stage identifier does not exist in the dialect tree.
@@ -70,7 +72,12 @@ pub enum CliError {
     InvalidAlignInput(String),
     /// Fewer than 2 positional forms were passed to `align`.
     InsufficientAlignForms,
-    /// Duplicate variety identifier in positional `align` arguments.
+    /// Invalid positional argument or option passed to `reconstruct` (mixed styles, unlabeled
+    /// guided forms, empty/`-` form, or `--top 0`).
+    InvalidReconstructInput(String),
+    /// Fewer than 2 positional forms were passed to `reconstruct`.
+    InsufficientReconstructForms,
+    /// Duplicate variety identifier in positional `align` or `reconstruct` arguments.
     DuplicateVariety(String),
 }
 
@@ -115,6 +122,9 @@ impl fmt::Display for CliError {
             Self::VerifyRequiresDialectTree => {
                 f.write_str("`verify` requires a rules file with `stage` blocks")
             }
+            Self::ReconstructFromStageRequiresGuided => f.write_str(
+                "`--from-stage` requires guided reconstruction (a rules file with `stage` blocks and without `--no-rules`)",
+            ),
             Self::DuplicateStageSelection(stage) => {
                 write!(f, "stage {stage:?} was specified more than once in `--stages`")
             }
@@ -132,8 +142,14 @@ impl fmt::Display for CliError {
             Self::InsufficientAlignForms => {
                 f.write_str("`align` requires at least 2 positional forms")
             }
+            Self::InvalidReconstructInput(detail) => {
+                write!(f, "invalid `reconstruct` input: {detail}")
+            }
+            Self::InsufficientReconstructForms => {
+                f.write_str("`reconstruct` requires at least 2 positional forms")
+            }
             Self::DuplicateVariety(variety) => {
-                write!(f, "variety {variety:?} was specified more than once in `align`")
+                write!(f, "variety {variety:?} was specified more than once")
             }
         }
     }
@@ -153,12 +169,15 @@ impl Error for CliError {
             | Self::UnexpectedStage(_)
             | Self::CompareRequiresDialectTree
             | Self::VerifyRequiresDialectTree
+            | Self::ReconstructFromStageRequiresGuided
             | Self::DuplicateStageSelection(_)
             | Self::UnknownStage(_)
             | Self::StdinConflict
             | Self::InvalidTable { .. }
             | Self::InvalidAlignInput(_)
             | Self::InsufficientAlignForms
+            | Self::InvalidReconstructInput(_)
+            | Self::InsufficientReconstructForms
             | Self::DuplicateVariety(_) => None,
         }
     }
@@ -232,6 +251,7 @@ mod tests {
             CliError::UnexpectedStage("attic".to_owned()),
             CliError::CompareRequiresDialectTree,
             CliError::VerifyRequiresDialectTree,
+            CliError::ReconstructFromStageRequiresGuided,
             CliError::DuplicateStageSelection("ionic".to_owned()),
             CliError::UnknownStage("doric".to_owned()),
             CliError::StdinConflict,
@@ -242,6 +262,8 @@ mod tests {
             },
             CliError::InvalidAlignInput("mixed forms".to_owned()),
             CliError::InsufficientAlignForms,
+            CliError::InvalidReconstructInput("unlabeled forms".to_owned()),
+            CliError::InsufficientReconstructForms,
             CliError::DuplicateVariety("italian".to_owned()),
         ];
         for err in plain_variants {
