@@ -13,9 +13,10 @@ use super::error::RuleError;
 
 /// Maximum number of distinct alpha variable names allowed in a single [`Rule`].
 ///
-/// Caps worst-case binding-state combinations in optional and Kleene contexts at
-/// `2^MAX_RULE_VARIABLES` (256), preventing unbounded CPU/memory consumption on untrusted rules.
-pub const MAX_RULE_VARIABLES: usize = 8;
+/// Paired with the runtime DP budget [`MAX_CONTEXT_STATES`](crate::engine::MAX_CONTEXT_STATES),
+/// this bounds CPU and memory usage even on untrusted rules with multi-valued enum variables
+/// (such as `Place`) inside `Optional` or `ZeroOrMore` contexts.
+pub const MAX_RULE_VARIABLES: usize = 4;
 
 /// Named set of segment symbols forming a phonological natural class.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

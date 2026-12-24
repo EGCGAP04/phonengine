@@ -2474,6 +2474,19 @@ mod tests {
                 ..
             })
         ));
+        assert!(matches!(
+            parse_program(
+                "rule r:\n  a > e / _ ([voiced=@v1]) ([voiced=@v2]) ([voiced=@v3]) ([voiced=@v4]) ([voiced=@v5])"
+            ),
+            Err(DslError {
+                kind: DslErrorKind::InvalidRule(RuleError::TooManyVariables {
+                    count: 5,
+                    max: 4,
+                    ..
+                }),
+                ..
+            })
+        ));
 
         // Automatic validate_against catches unknown symbols in M5 constructs too.
         for bad in [

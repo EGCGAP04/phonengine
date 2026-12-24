@@ -22,8 +22,8 @@ pub use dsl::{
 pub use engine::{
     ApplicationMode, ConstrainedPattern, ContextElement, DerivationStep, DerivationTrace,
     DialectError, DialectNode, DialectTrace, DialectTree, EngineError, Environment,
-    MAX_RULE_VARIABLES, NaturalClass, Pattern, PatternBase, ReplacementItem, Rule, RuleError,
-    SegmentMutation, StageTrace, TreeDerivation, apply_rule, derive,
+    MAX_CONTEXT_STATES, MAX_RULE_VARIABLES, NaturalClass, Pattern, PatternBase, ReplacementItem,
+    Rule, RuleError, SegmentMutation, StageTrace, TreeDerivation, apply_rule, derive,
 };
 pub use phonology::{
     Backness, FeatureBundle, FeatureDomain, FeatureField, FeatureMutation, FeaturePattern,

@@ -26,8 +26,8 @@ pub struct ReconstructConfig {
     /// Whether `None` (absent in proto-form / epenthetic in daughters) is considered as a column
     /// candidate and during guided deletion refinement.
     pub allow_epenthesis: bool,
-    /// Whether guided reconstruction runs bounded 1-edit local refinement when the best beam
-    /// candidate still has `total_distance > 0`.
+    /// Whether guided reconstruction runs bounded 1-edit local refinement when no beam candidate
+    /// achieves `total_distance == 0 && all_matched()`.
     pub refine: bool,
     /// Maximum number of deterministic local-refinement descent rounds in guided mode.
     pub max_refinement_steps: usize,
@@ -81,8 +81,9 @@ pub struct ColumnReconstruction {
 pub struct ReconstructedCandidate {
     /// Proposed proto-form.
     pub proto: Word,
-    /// Exact integer parsimony cost (sum of column costs from beam search, or summed pairwise
-    /// alignment distance against attested forms for refined candidates).
+    /// Exact integer parsimony cost: sum of column costs in parsimony mode, or summed pairwise
+    /// alignment distance against attested forms (uniform scale across beam and refined candidates)
+    /// in guided mode.
     pub parsimony_cost: u64,
     /// Verification outcome against the [`DialectTree`] in guided mode (`None` in parsimony mode).
     pub verification: Option<ProtoVerification>,
@@ -146,10 +147,11 @@ pub fn reconstruct_parsimony(
     validate_inputs(inventory, config)?;
     let alignment = align_cognates(set, &config.weights);
     let columns = reconstruct_columns_flat(&alignment, inventory, config);
-    let beam = generate_beam_candidates(&columns, config.beam_width);
+    let beam = generate_beam_candidates(&columns, config.beam_width, true);
 
     let mut candidates: Vec<ReconstructedCandidate> = beam
         .into_iter()
+        .filter(|(proto, _)| alignment.is_empty() || !proto.is_empty())
         .map(|(proto, parsimony_cost)| ReconstructedCandidate {
             proto,
             parsimony_cost,
@@ -157,6 +159,14 @@ pub fn reconstruct_parsimony(
             refined: false,
         })
         .collect();
+
+    if !alignment.is_empty()
+        && candidates.is_empty()
+        && let Some(fallback) = fallback_non_empty_parsimony(&alignment, inventory, config)
+    {
+        candidates.push(fallback);
+    }
+
     candidates.sort_by(cmp_parsimony_candidates);
     candidates.truncate(config.max_results);
 
@@ -199,7 +209,7 @@ pub fn reconstruct_guided(
     let effective_weights = effective_weights(config);
     let alignment = align_cognates(set, &effective_weights);
     let columns = reconstruct_columns_sankoff(&alignment, tree, resolved_from, inventory, config);
-    let beam = generate_beam_candidates(&columns, config.beam_width);
+    let beam = generate_beam_candidates(&columns, config.beam_width, false);
 
     let verify_cfg = VerifyConfig {
         weights: config.weights,
@@ -210,17 +220,20 @@ pub fn reconstruct_guided(
     let mut candidates = Vec::new();
     let mut discarded_candidates = 0_usize;
 
-    for (proto, parsimony_cost) in beam {
+    for (proto, _sankoff_cost) in beam {
         if !evaluated.insert(proto.clone()) {
             continue;
         }
         match evaluate_candidate(set, tree, inventory, from_stage, &proto, &verify_cfg)? {
-            Some(verification) => candidates.push(ReconstructedCandidate {
-                proto,
-                parsimony_cost,
-                verification: Some(verification),
-                refined: false,
-            }),
+            Some(verification) => {
+                let parsimony_cost = compute_alignment_parsimony(&proto, set, &effective_weights);
+                candidates.push(ReconstructedCandidate {
+                    proto,
+                    parsimony_cost,
+                    verification: Some(verification),
+                    refined: false,
+                });
+            }
             None => discarded_candidates += 1,
         }
     }
@@ -708,9 +721,78 @@ const fn sat_inf_add(a: u64, b: u64) -> u64 {
     }
 }
 
+fn fallback_non_empty_parsimony(
+    alignment: &MultiAlignment,
+    inventory: &Inventory,
+    config: &ReconstructConfig,
+) -> Option<ReconstructedCandidate> {
+    let gap = u64::from(config.weights.gap_penalty);
+    let none_costs: Vec<u64> = alignment
+        .columns()
+        .iter()
+        .map(|reflexes| {
+            reflexes.iter().fold(0_u64, |acc, r| {
+                if r.is_some() {
+                    acc.saturating_add(gap)
+                } else {
+                    acc
+                }
+            })
+        })
+        .collect();
+    let all_none_total = none_costs
+        .iter()
+        .fold(0_u64, |acc, &c| acc.saturating_add(c));
+
+    let mut best: Option<(u64, usize, Segment)> = None;
+    for (col_idx, reflexes) in alignment.columns().iter().enumerate() {
+        let base_other_cols = all_none_total.saturating_sub(none_costs[col_idx]);
+        for (symbol, bundle) in inventory.iter() {
+            let stress = infer_column_stress(reflexes, bundle);
+            let seg = Segment::new(symbol, *bundle, stress);
+            let mut col_cost = 0_u64;
+            let mut exact_matches = 0_usize;
+            for reflex in reflexes {
+                match reflex {
+                    Some(att) => {
+                        col_cost = col_cost.saturating_add(u64::from(segment_distance(
+                            &seg,
+                            att,
+                            &config.weights,
+                        )));
+                        if att.symbol == symbol {
+                            exact_matches += 1;
+                        }
+                    }
+                    None => col_cost = col_cost.saturating_add(gap),
+                }
+            }
+            let total_cost = base_other_cols.saturating_add(col_cost);
+            let replace = match &best {
+                None => true,
+                Some((best_cost, best_exact, best_seg)) => {
+                    (total_cost, Reverse(exact_matches), seg.symbol.as_str())
+                        < (*best_cost, Reverse(*best_exact), best_seg.symbol.as_str())
+                }
+            };
+            if replace {
+                best = Some((total_cost, exact_matches, seg));
+            }
+        }
+    }
+
+    best.map(|(parsimony_cost, _, seg)| ReconstructedCandidate {
+        proto: Word::new(vec![seg]),
+        parsimony_cost,
+        verification: None,
+        refined: false,
+    })
+}
+
 fn generate_beam_candidates(
     columns: &[ColumnReconstruction],
     beam_width: usize,
+    prefer_longer: bool,
 ) -> Vec<(Word, u64)> {
     let mut beam: Vec<(Word, u64)> = vec![(Word::new(Vec::new()), 0)];
 
@@ -736,8 +818,13 @@ fn generate_beam_candidates(
 
         let mut ranked: Vec<(Word, u64)> = next.into_iter().collect();
         ranked.sort_by(|(w1, c1), (w2, c2)| {
+            let len_ord = if prefer_longer {
+                Reverse(w1.len()).cmp(&Reverse(w2.len()))
+            } else {
+                w1.len().cmp(&w2.len())
+            };
             c1.cmp(c2)
-                .then_with(|| w1.len().cmp(&w2.len()))
+                .then(len_ord)
                 .then_with(|| w1.to_spaced().cmp(&w2.to_spaced()))
         });
         ranked.truncate(beam_width);
@@ -908,8 +995,13 @@ fn generate_one_edit_neighbors(
         ranked_subs.truncate(config.max_refinement_neighbors);
 
         for (_, sym, bundle) in ranked_subs {
+            let next_stress = if seg.bundle.syllabic && !bundle.syllabic {
+                Stress::Unstressed
+            } else {
+                seg.stress
+            };
             let mut next = segs.to_vec();
-            next[pos] = Segment::new(sym, bundle, seg.stress);
+            next[pos] = Segment::new(sym, bundle, next_stress);
             neighbors.push(Word::new(next));
         }
     }
@@ -978,7 +1070,7 @@ fn cmp_column_candidates(a: &ColumnCandidate, b: &ColumnCandidate) -> Ordering {
 fn cmp_parsimony_candidates(a: &ReconstructedCandidate, b: &ReconstructedCandidate) -> Ordering {
     a.parsimony_cost
         .cmp(&b.parsimony_cost)
-        .then_with(|| a.proto.len().cmp(&b.proto.len()))
+        .then_with(|| Reverse(a.proto.len()).cmp(&Reverse(b.proto.len())))
         .then_with(|| a.proto.to_spaced().cmp(&b.proto.to_spaced()))
 }
 
@@ -1288,6 +1380,311 @@ mod tests {
             s_best
                 .verification
                 .as_ref()
+                .is_some_and(ProtoVerification::all_matched)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parsimony_prefers_longer_form_on_ties_and_never_returns_empty_for_non_empty_inputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let inv = sample_inventory()?;
+
+        // Tie between preserving `a` (deletion in `b`) vs dropping `a` (epenthesis in `a`):
+        // longer form `p ˈi t a` wins over `p ˈi t`.
+        let apocope = CognateSet::new(
+            "apocope",
+            BTreeMap::from([
+                ("a".to_owned(), Word::from_spaced("p ˈi t a", &inv)?),
+                ("b".to_owned(), Word::from_spaced("p ˈi t", &inv)?),
+            ]),
+        )?;
+        let rec = reconstruct_parsimony(&apocope, &inv, &ReconstructConfig::default())?;
+        assert_eq!(
+            rec.best().map(|c| c.proto.to_spaced()).as_deref(),
+            Some("p ˈi t a")
+        );
+
+        // Divergent forms (`a` vs `p`) align as `(-, p)` + `(a, -)`, so `*p a`, `*a`, and `*p`
+        // tie at cost 20; parsimony prefers the longer `*p a` and never emits empty `""`.
+        let divergent = CognateSet::new(
+            "div",
+            BTreeMap::from([
+                ("a".to_owned(), Word::from_spaced("a", &inv)?),
+                ("b".to_owned(), Word::from_spaced("p", &inv)?),
+            ]),
+        )?;
+        let div_rec = reconstruct_parsimony(&divergent, &inv, &ReconstructConfig::default())?;
+        assert!(div_rec.candidates.iter().all(|c| !c.proto.is_empty()));
+        assert_eq!(
+            div_rec.best().map(|c| c.proto.to_spaced()).as_deref(),
+            Some("p a")
+        );
+
+        // Even with `top_candidates_per_column = 1` where every column has majority gaps,
+        // fallback guarantees a non-empty proto-form.
+        let sparse = CognateSet::new(
+            "sparse",
+            BTreeMap::from([
+                ("a".to_owned(), Word::from_spaced("a", &inv)?),
+                ("b".to_owned(), Word::from_spaced("p", &inv)?),
+                ("c".to_owned(), Word::from_spaced("t", &inv)?),
+            ]),
+        )?;
+        let sparse_rec = reconstruct_parsimony(
+            &sparse,
+            &inv,
+            &ReconstructConfig {
+                top_candidates_per_column: 1,
+                ..ReconstructConfig::default()
+            },
+        )?;
+        assert!(sparse_rec.best().is_some_and(|c| !c.proto.is_empty()));
+
+        // All-empty input forms still legitimately reconstruct an empty proto-form.
+        let all_empty = CognateSet::new(
+            "empty",
+            BTreeMap::from([
+                ("a".to_owned(), Word::new(Vec::new())),
+                ("b".to_owned(), Word::new(Vec::new())),
+            ]),
+        )?;
+        let empty_rec = reconstruct_parsimony(&all_empty, &inv, &ReconstructConfig::default())?;
+        assert_eq!(empty_rec.best().map(|c| c.proto.len()), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn guided_edge_cases_cover_no_epenthesis_no_refine_internal_attested_all_discarded_and_stress_guard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let inv = sample_inventory()?;
+
+        // 1. Substitution refinement must NOT transfer Stress::Primary from vowel `ˈi` to
+        // non-syllabic approximant `j`.
+        let neighbors = generate_one_edit_neighbors(
+            &Word::from_spaced("p ˈi", &inv)?,
+            &inv,
+            &ReconstructConfig {
+                max_refinement_neighbors: inv.len(),
+                ..ReconstructConfig::default()
+            },
+        );
+        for neighbor in &neighbors {
+            for seg in neighbor.segments() {
+                if !seg.bundle.syllabic {
+                    assert_eq!(
+                        seg.stress,
+                        Stress::Unstressed,
+                        "non-syllabic segment {:?} unexpectedly carried stress in {}",
+                        seg.symbol,
+                        neighbor.to_spaced()
+                    );
+                }
+            }
+        }
+
+        // 2. `allow_epenthesis = false` excludes `None` from root column candidates while still
+        // allowing daughter deletions inside Sankoff DP.
+        let voice_t = Rule::new(
+            "voice_t",
+            "t > d",
+            vec![Pattern::Literal("t".to_owned())],
+            vec![ReplacementItem::Literal("d".to_owned())],
+            vec![],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        let drop_d = Rule::new(
+            "drop_d",
+            "d > ∅",
+            vec![Pattern::Literal("d".to_owned())],
+            vec![],
+            vec![],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        let tree = DialectTree::new(vec![
+            DialectNode::new("proto", "Proto", None, vec![]),
+            DialectNode::new("mid", "Mid", Some("proto".to_owned()), vec![voice_t]),
+            DialectNode::new("leaf_a", "Leaf A", Some("mid".to_owned()), vec![drop_d]),
+            DialectNode::new("leaf_b", "Leaf B", Some("proto".to_owned()), vec![]),
+        ])?;
+
+        let set_del = CognateSet::new(
+            "elision",
+            BTreeMap::from([
+                ("leaf_a".to_owned(), Word::from_spaced("p ˈa", &inv)?),
+                ("leaf_b".to_owned(), Word::from_spaced("p ˈa t", &inv)?),
+            ]),
+        )?;
+        let no_ep = reconstruct_guided(
+            &set_del,
+            &tree,
+            &inv,
+            None,
+            &ReconstructConfig {
+                allow_epenthesis: false,
+                ..ReconstructConfig::default()
+            },
+        )?;
+        assert!(
+            no_ep
+                .columns
+                .iter()
+                .all(|col| col.candidates.iter().all(|c| c.segment.is_some()))
+        );
+        assert_eq!(
+            no_ep.best().map(|c| c.proto.to_spaced()).as_deref(),
+            Some("p ˈa t")
+        );
+
+        // 3. Non-leaf attested stage (`mid` attested alongside its child `leaf_a`) exercises
+        // internal-node `attested_cost` in Sankoff DP.
+        let internal_set = CognateSet::new(
+            "internal_stage",
+            BTreeMap::from([
+                ("mid".to_owned(), Word::from_spaced("p ˈa d", &inv)?),
+                ("leaf_a".to_owned(), Word::from_spaced("p ˈa", &inv)?),
+            ]),
+        )?;
+        let internal_rec = reconstruct_guided(
+            &internal_set,
+            &tree,
+            &inv,
+            None,
+            &ReconstructConfig::default(),
+        )?;
+        assert!(
+            internal_rec
+                .best()
+                .and_then(|c| c.verification.as_ref())
+                .is_some_and(ProtoVerification::all_matched)
+        );
+
+        // 4. `refine = false` and `max_refinement_steps = 0` produce no refined candidates.
+        let no_ref = reconstruct_guided(
+            &set_del,
+            &tree,
+            &inv,
+            None,
+            &ReconstructConfig {
+                refine: false,
+                ..ReconstructConfig::default()
+            },
+        )?;
+        assert!(no_ref.candidates.iter().all(|c| !c.refined));
+
+        let zero_steps = reconstruct_guided(
+            &set_del,
+            &tree,
+            &inv,
+            None,
+            &ReconstructConfig {
+                max_refinement_steps: 0,
+                ..ReconstructConfig::default()
+            },
+        )?;
+        assert!(zero_steps.candidates.iter().all(|c| !c.refined));
+
+        // 5. All candidates discarded when every derivation fails produces empty candidates and
+        // accurate `discarded_candidates` count without erroring.
+        let always_fail = Rule::new(
+            "always_fail",
+            "any segment > z (missing)",
+            vec![Pattern::Features(crate::phonology::FeaturePattern::new())],
+            vec![ReplacementItem::Literal("z".to_owned())],
+            vec![],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        let failing_tree = DialectTree::new(vec![
+            DialectNode::new("proto", "Proto", None, vec![]),
+            DialectNode::new("d1", "D1", Some("proto".to_owned()), vec![always_fail]),
+            DialectNode::new("d2", "D2", Some("proto".to_owned()), vec![]),
+        ])?;
+        let fail_set = CognateSet::new(
+            "all_discarded",
+            BTreeMap::from([
+                ("d1".to_owned(), Word::from_spaced("p a", &inv)?),
+                ("d2".to_owned(), Word::from_spaced("p a", &inv)?),
+            ]),
+        )?;
+        let discarded = reconstruct_guided(
+            &fail_set,
+            &failing_tree,
+            &inv,
+            None,
+            &ReconstructConfig {
+                allow_epenthesis: false,
+                ..ReconstructConfig::default()
+            },
+        )?;
+        assert!(discarded.candidates.is_empty());
+        assert!(discarded.discarded_candidates > 0);
+
+        // 6. `reconstruct_batch_guided` with empty sets validates `from_stage`, and extreme
+        // `u32::MAX` weights saturate cleanly without overflow or panic.
+        assert_eq!(
+            reconstruct_batch_guided(
+                &[],
+                &tree,
+                &inv,
+                Some("missing"),
+                &ReconstructConfig::default(),
+            ),
+            Err(ComparativeError::UnknownStage {
+                stage_id: "missing".to_owned(),
+            })
+        );
+        let max_weights = DistanceWeights {
+            gap_penalty: u32::MAX,
+            vowel_consonant_penalty: u32::MAX,
+            place_step: u32::MAX,
+            place_missing: u32::MAX,
+            height_step: u32::MAX,
+            height_missing: u32::MAX,
+            backness_step: u32::MAX,
+            backness_missing: u32::MAX,
+            voiced: u32::MAX,
+            aspirated: u32::MAX,
+            palatalized: u32::MAX,
+            labialized: u32::MAX,
+            rounded: u32::MAX,
+            syllabic: u32::MAX,
+            long: u32::MAX,
+            stress: u32::MAX,
+        };
+        let extreme_cfg = ReconstructConfig {
+            weights: max_weights,
+            beam_width: 4,
+            max_refinement_steps: 1,
+            ..ReconstructConfig::default()
+        };
+        assert!(reconstruct_parsimony(&set_del, &inv, &extreme_cfg).is_ok());
+        assert!(reconstruct_guided(&set_del, &tree, &inv, None, &extreme_cfg).is_ok());
+
+        // 7. `ignore_stress: true` in guided mode accepts stress-only differences as exact.
+        let stress_diff_set = CognateSet::new(
+            "ignore_stress",
+            BTreeMap::from([
+                ("leaf_b".to_owned(), Word::from_spaced("p ˈa t", &inv)?),
+                ("mid".to_owned(), Word::from_spaced("p a d", &inv)?),
+            ]),
+        )?;
+        let lenient = reconstruct_guided(
+            &stress_diff_set,
+            &tree,
+            &inv,
+            None,
+            &ReconstructConfig {
+                ignore_stress: true,
+                ..ReconstructConfig::default()
+            },
+        )?;
+        assert!(
+            lenient
+                .best()
+                .and_then(|c| c.verification.as_ref())
                 .is_some_and(ProtoVerification::all_matched)
         );
         Ok(())

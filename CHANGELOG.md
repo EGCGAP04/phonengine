@@ -6,21 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-23
+
+Fourth release of PhonEngine covering Milestone 7 (`M7: Automated proto-form reconstruction`): deterministic tree-agnostic and `DialectTree`-guided automated proto-form reconstruction, ancestor-only partial tree derivation, bounded alpha-variable context matching, the `reconstruct` CLI subcommand, and deferred CLI/comparative improvements.
+
 ### Added
 
-- Milestone 7 specification in `SPEC.md` defining automated proto-form reconstruction (`src/comparative/reconstruct.rs` with flat-centroid and exact integer Sankoff phylogenetic parsimony, deterministic stress voting, bounded beam candidate generation, `DialectTree`-guided verification and bounded 1-edit local refinement tolerant of per-candidate `EngineError`s, and `ComparativeError` extensions), partial ancestor-only derivation (`DialectTree::derive_stages`, `EngineError::StageNotDescendant`), the `MAX_RULE_VARIABLES` cap (`RuleError::TooManyVariables`), the `reconstruct` CLI subcommand (supporting both TSV tables and positional forms with `text`/`markdown`/`json` export), and deferred CLI quality-of-life improvements (#7–#12).
-- `MAX_RULE_VARIABLES` (`8`) and `RuleError::TooManyVariables` in `src/engine/` to cap worst-case α-variable binding states in optional and Kleene contexts.
+- Milestone 7 specification in `SPEC.md` defining automated proto-form reconstruction (`src/comparative/reconstruct.rs` with flat-centroid and exact integer Sankoff phylogenetic parsimony, deterministic stress voting, bounded beam candidate generation, `DialectTree`-guided verification and bounded 1-edit local refinement tolerant of per-candidate `EngineError`s, and `ComparativeError` extensions), partial ancestor-only derivation (`DialectTree::derive_stages`, `EngineError::StageNotDescendant`), the `MAX_RULE_VARIABLES` / `MAX_CONTEXT_STATES` bounds (`RuleError::TooManyVariables`, `EngineError::ContextStateLimitExceeded`), the `reconstruct` CLI subcommand (supporting both TSV tables and positional forms with `text`/`markdown`/`json` export), and deferred CLI quality-of-life improvements (#7–#12).
+- `MAX_RULE_VARIABLES` (`4`), `RuleError::TooManyVariables`, `MAX_CONTEXT_STATES` (`4_096`), and `EngineError::ContextStateLimitExceeded` in `src/engine/` to strictly cap distinct alpha variables and DP binding states per context layer even on untrusted rules with multi-valued enum variables.
 - `DialectTree::derive_stages` and `EngineError::StageNotDescendant` in `src/engine/dialect.rs` unifying internal tree traversal with `derive_tree` and `derive_from_stage`, and updated `verify_proto` to derive only ancestor paths of attested stages.
 - `std`-only automated proto-form reconstruction in `src/comparative/reconstruct.rs` (`ReconstructConfig`, `ColumnCandidate`, `ColumnReconstruction`, `ReconstructedCandidate`, `ProtoReconstruction`, `BatchReconstruction`, `reconstruct_parsimony`, `reconstruct_guided`, `reconstruct_batch_parsimony`, `reconstruct_batch_guided`, plus `ComparativeError::EmptyInventory` and `ComparativeError::InvalidReconstructConfig`), re-exported from `src/lib.rs`, with unit tests and integration tests against the Romance and Greek historical grammars in `tests/comparative.rs`.
-- CLI `reconstruct` subcommand in `src/cli/` supporting guided `DialectTree` reconstruction and tree-agnostic `--no-rules` parsimony, both TSV tables (`-c`/`--cognates` or `stdin`) and positional forms (`STAGE=WORD` or unlabeled), `--from-stage`, `--top`, `--no-refine`, `--ignore-stress`, `--spaced`, deterministic `text`/`markdown`/`json` export, `CliError` extensions, end-to-end tests in `tests/cli.rs`, and updated `README.md` usage examples.
+- CLI `reconstruct` subcommand in `src/cli/` supporting guided `DialectTree` reconstruction and tree-agnostic `--no-rules` parsimony, both TSV tables (`-c`/`--cognates` or `stdin`) and positional forms (`STAGE=WORD` or unlabeled), `--from-stage`, `--top`, `--no-refine`, `--ignore-stress`, `--spaced`, deterministic `text`/`markdown`/`json` export, `CliError` extensions (`ReconstructGuidedOnlyOption`, `InvalidReconstructInput`, `InsufficientReconstructForms`), guided TSV header stage validation, end-to-end tests in `tests/cli.rs`, and updated `README.md` documentation.
 
 ### Changed
 
-- Updated `compare` to derive only ancestor paths of the selected stages via `DialectTree::derive_stages` so broken unrequested branches do not abort comparison (#7).
-- Zero-padded unlabeled positional variety labels (`w01`..`w10`) in `align` and parsimony `reconstruct` to preserve numeric ordering in `BTreeMap` (#9).
-- Surfaced explicit `stress mismatch` status in `verify` `text` and `markdown` outputs when predicted and attested forms match segmentally but differ in prosodic stress (#10).
-- Ignored zero-width combining diacritics when measuring visual column widths in aligned `text` tables (`compare`, `align`, `correspondences`, `verify`) (#11).
-- Supported `-w -` / `--words -` for reading words from `stdin` (with `CliError::StdinConflict` checks), handled `ErrorKind::BrokenPipe` on `stdout` cleanly with exit code `0`, and deduplicated `stdin`/file source reading helpers in `src/cli/mod.rs` (#12).
+- Updated `compare` to derive only ancestor paths of the selected stages via `DialectTree::derive_stages` so broken unrequested branches do not abort comparison.
+- Zero-padded unlabeled positional variety labels (`w01`..`w10`) in `align` and parsimony `reconstruct` to preserve numeric ordering in `BTreeMap`.
+- Surfaced explicit `stress mismatch` status in `verify` `text` and `markdown` outputs when predicted and attested forms match segmentally but differ in prosodic stress (changing the `verify` Markdown `Match` column values from `yes`/`no` to `ok`, `stress mismatch`, and `mismatch`).
+- Ignored zero-width combining diacritics when measuring visual column widths in aligned `text` tables (`compare`, `align`, `correspondences`, `verify`).
+- Supported `-w -` / `--words -` for reading words from `stdin` (with `CliError::StdinConflict` checks), handled `ErrorKind::BrokenPipe` on `stdout` cleanly with exit code `0`, and deduplicated `stdin`/file source reading helpers in `src/cli/mod.rs`.
+- Refined `reconstruct_parsimony` to prefer longer proto-forms on cost ties and never return an empty proto-form when input forms contain segments; prevented guided substitution refinement from transferring stress from syllabic segments onto non-syllabic replacements; unified guided `parsimony_cost` across beam and refined candidates; and surfaced discarded candidate counts in `reconstruct` Markdown output with proper singular/plural wording.
+- Bumped crate version to `0.4.0` in `Cargo.toml` / `Cargo.lock` and marked Milestone 7 completed in `SPEC.md`, `README.md`, `AGENTS.md`, and `.github/ISSUE_TEMPLATE/*.yml`.
 
 ## [0.3.0] - 2026-12-23
 
@@ -85,7 +91,8 @@ First release of PhonEngine: deterministic phonological evolution and comparativ
   - `CliError` with path/stream context (`Io`, `Dsl`, `EmptyInventory`, `Tokenize`, `SpacedParse`, `Engine`, `MissingStage`, `UnexpectedStage`, `CompareRequiresDialectTree`, `DuplicateStageSelection`, `UnknownStage`, `StdinConflict`) and exit codes `0`, `1`, and `2`.
 - **Test suites**: unit tests across all public modules plus external integration suites in `tests/golden_mvp.rs`, `tests/dsl_mvp.rs`, `tests/dialect_tree.rs`, and `tests/cli.rs`.
 
-[Unreleased]: https://github.com/EGCGAP04/phonengine/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/EGCGAP04/phonengine/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/EGCGAP04/phonengine/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/EGCGAP04/phonengine/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/EGCGAP04/phonengine/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/EGCGAP04/phonengine/releases/tag/v0.1.0

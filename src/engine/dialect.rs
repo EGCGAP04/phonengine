@@ -420,6 +420,10 @@ impl DialectTree {
     /// descendants (matching [`derive_from_stage`](Self::derive_from_stage)). Unrequested branches
     /// are not evaluated.
     ///
+    /// In the returned [`TreeDerivation`], [`TreeDerivation::leaf_outcomes`] reports only global
+    /// tree leaves included in the derived subset; use [`TreeDerivation::word_at`] when querying
+    /// intermediate stages.
+    ///
     /// # Errors
     ///
     /// - [`EngineError::UnknownStage`] if `from_stage` or any target stage does not exist.
@@ -1055,6 +1059,57 @@ mod tests {
         assert_eq!(
             tree.derive_stages(&word, Some("missing"), &["good_leaf"], &inv),
             Err(EngineError::UnknownStage("missing".to_owned()))
+        );
+
+        // Root rules run when `from_stage` is `None` or `Some(root_id)`, while non-root
+        // `from_stage` rules are skipped.
+        let root_rule = Rule::new(
+            "root_s_to_h",
+            "s > h",
+            vec![Pattern::Literal("s".to_owned())],
+            vec![ReplacementItem::Literal("h".to_owned())],
+            vec![],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        let mid_rule = Rule::new(
+            "mid_a_raise",
+            "aː > eː",
+            vec![Pattern::Literal("aː".to_owned())],
+            vec![ReplacementItem::Literal("eː".to_owned())],
+            vec![],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        let rooted_tree = DialectTree::new(vec![
+            DialectNode::new("pie", "PIE", None, vec![root_rule]),
+            DialectNode::new("mid", "Mid", Some("pie".to_owned()), vec![mid_rule]),
+            DialectNode::new("leaf", "Leaf", Some("mid".to_owned()), vec![]),
+        ])?;
+        let sw = Word::from_spaced("s aː", &inv)?;
+        assert_eq!(
+            rooted_tree
+                .derive_stages(&sw, None, &["leaf"], &inv)?
+                .word_at("leaf")
+                .map(Word::to_spaced)
+                .as_deref(),
+            Some("h eː")
+        );
+        assert_eq!(
+            rooted_tree
+                .derive_stages(&sw, Some("pie"), &["leaf"], &inv)?
+                .word_at("leaf")
+                .map(Word::to_spaced)
+                .as_deref(),
+            Some("h eː")
+        );
+        assert_eq!(
+            rooted_tree
+                .derive_stages(&sw, Some("mid"), &["leaf"], &inv)?
+                .word_at("leaf")
+                .map(Word::to_spaced)
+                .as_deref(),
+            Some("s aː")
         );
         Ok(())
     }

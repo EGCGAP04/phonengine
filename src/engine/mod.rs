@@ -6,7 +6,7 @@ pub mod error;
 pub mod rule;
 pub mod trace;
 
-pub use applier::{apply_rule, derive};
+pub use applier::{MAX_CONTEXT_STATES, apply_rule, derive};
 pub use dialect::{DialectNode, DialectTrace, DialectTree, StageTrace, TreeDerivation};
 pub use error::{DialectError, EngineError, RuleError};
 pub use rule::{
