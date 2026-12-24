@@ -328,7 +328,7 @@ fn verifies_root_intermediate_mismatched_and_stress_tolerant_proto_hypotheses()
 #[test]
 fn reconstructs_romance_and_greek_proto_forms_guided_and_parsimony()
 -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(MAX_RULE_VARIABLES, 8);
+    assert_eq!(MAX_RULE_VARIABLES, 4);
 
     // 1. Classical Latin -> Romance guided batch reconstruction on all 5 fixture cognates.
     let romance = parse_program(LATIN_TO_ROMANCE_DSL)?;
@@ -481,6 +481,32 @@ fn reconstructs_romance_and_greek_proto_forms_guided_and_parsimony()
     assert_eq!(mother_best.proto.to_compact(), "mˈaːteːr");
     assert!(
         mother_best
+            .verification
+            .as_ref()
+            .is_some_and(|v| v.all_matched() && v.total_distance == 0)
+    );
+
+    // Also test guided reconstruction from the `pie` root (exercises initial `s > h` and
+    // Attic-Ionic `aː > eː` + Ionic psilosis `h > ∅`).
+    let sign_set = CognateSet::new(
+        "sign",
+        BTreeMap::from([
+            ("attic".to_owned(), tokenize_word("hˈeːma", g_inv)?),
+            ("doric".to_owned(), tokenize_word("hˈaːma", g_inv)?),
+            ("ionic".to_owned(), tokenize_word("ˈeːma", g_inv)?),
+        ]),
+    )?;
+    let sign_rec = reconstruct_guided(
+        &sign_set,
+        g_tree,
+        g_inv,
+        None,
+        &ReconstructConfig::default(),
+    )?;
+    assert_eq!(sign_rec.from_stage.as_deref(), Some("pie"));
+    let sign_best = sign_rec.best().ok_or("expected pie sign candidate")?;
+    assert!(
+        sign_best
             .verification
             .as_ref()
             .is_some_and(|v| v.all_matched() && v.total_distance == 0)

@@ -53,7 +53,7 @@ cargo run -- reconstruct examples/latin_to_romance.phon --no-rules vˈiə vˈita
 
 `align --cognates`, `correspondences`, `verify`, and `reconstruct --cognates` read UTF-8 tab-separated (`.tsv`) tables (or `-` for `stdin`). A leading UTF-8 BOM is stripped, blank lines and `#`/`//` comment lines are ignored, every table must contain a header and at least one data row, and row IDs must be non-empty and unique:
 
-- **Cognates table** (`align --cognates`, `correspondences`, `reconstruct --cognates`): header `id<TAB><var1><TAB><var2>[<TAB><var3>...]`. Every variety cell must be non-empty and not `-` (missing lexical items are rejected rather than treated as phonological elision).
+- **Cognates table** (`align --cognates`, `correspondences`, `reconstruct --cognates`): header `id<TAB><var1><TAB><var2>[<TAB><var3>...]`. Every variety cell must be non-empty and not `-` (missing lexical items are rejected rather than treated as phonological elision). In guided `reconstruct` mode (when `<RULES>` defines a dialect tree and `--no-rules` is not set), every variety column in the header must match a stage in the dialect tree under `--from-stage`. In `reconstruct` output, `distance` is the summed verification alignment distance between predicted and attested reflexes, `parsimony` is the summed pairwise feature distance from the candidate proto-form directly to the attested reflexes, and `refined` marks candidates discovered by bounded 1-edit local refinement beyond the initial beam.
   ```tsv
   id	french	italian	spanish
   life	vˈiə	vˈita	vˈida
@@ -153,7 +153,7 @@ cargo run -- reconstruct examples/latin_to_romance.phon --no-rules vˈiə vˈita
 - [x] **M4**: CLI (`src/cli/`) with `clap` and Markdown/JSON export.
 - [x] **M5**: Phonological expressiveness (stress-aware rules, alpha feature variables, multi-context/optional environments, and historical grammar examples).
 - [x] **M6**: Comparative reconstruction (feature-based cognate alignment, sound correspondence tables, and proto-form verification).
-- [ ] **M7**: Automated proto-form reconstruction (feature-based proto-segment inference, ranked `*proto` candidates verified against `DialectTree`, and CLI `reconstruct`).
+- [x] **M7**: Automated proto-form reconstruction (feature-based proto-segment inference, ranked `*proto` candidates verified against `DialectTree`, and CLI `reconstruct`).
 - [ ] **M8**: Syllable structure and prosodic phonology (sonority-based syllabification, syllable boundary contexts, syllable weight queries, and stress assignment rules).
 
 ## License

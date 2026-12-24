@@ -49,8 +49,9 @@ pub enum CliError {
     CompareRequiresDialectTree,
     /// `verify` was invoked on a flat rule program without `stage` blocks.
     VerifyRequiresDialectTree,
-    /// `--from-stage` in `reconstruct` was combined with `--no-rules` or a flat rule program.
-    ReconstructFromStageRequiresGuided,
+    /// A guided-only `reconstruct` option (`--from-stage`, `--no-refine`, or `--ignore-stress`)
+    /// was combined with `--no-rules` or a flat rule program.
+    ReconstructGuidedOnlyOption(String),
     /// `--stages` listed the same stage identifier more than once.
     DuplicateStageSelection(String),
     /// A requested stage identifier does not exist in the dialect tree.
@@ -122,8 +123,9 @@ impl fmt::Display for CliError {
             Self::VerifyRequiresDialectTree => {
                 f.write_str("`verify` requires a rules file with `stage` blocks")
             }
-            Self::ReconstructFromStageRequiresGuided => f.write_str(
-                "`--from-stage` requires guided reconstruction (a rules file with `stage` blocks and without `--no-rules`)",
+            Self::ReconstructGuidedOnlyOption(flag) => write!(
+                f,
+                "`{flag}` requires guided reconstruction (a rules file with `stage` blocks and without `--no-rules`)"
             ),
             Self::DuplicateStageSelection(stage) => {
                 write!(f, "stage {stage:?} was specified more than once in `--stages`")
@@ -169,7 +171,7 @@ impl Error for CliError {
             | Self::UnexpectedStage(_)
             | Self::CompareRequiresDialectTree
             | Self::VerifyRequiresDialectTree
-            | Self::ReconstructFromStageRequiresGuided
+            | Self::ReconstructGuidedOnlyOption(_)
             | Self::DuplicateStageSelection(_)
             | Self::UnknownStage(_)
             | Self::StdinConflict
@@ -251,7 +253,7 @@ mod tests {
             CliError::UnexpectedStage("attic".to_owned()),
             CliError::CompareRequiresDialectTree,
             CliError::VerifyRequiresDialectTree,
-            CliError::ReconstructFromStageRequiresGuided,
+            CliError::ReconstructGuidedOnlyOption("--from-stage".to_owned()),
             CliError::DuplicateStageSelection("ionic".to_owned()),
             CliError::UnknownStage("doric".to_owned()),
             CliError::StdinConflict,

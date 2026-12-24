@@ -388,6 +388,7 @@ fn align_command<R: BufRead>(
         &program.inventory,
         export.spaced,
         PositionalCommand::Align,
+        None,
         stdin,
     )?;
 
@@ -407,7 +408,13 @@ fn correspondences_command<R: BufRead>(
     stdin: &mut R,
 ) -> Result<String, CliError> {
     let (source_name, contents) = read_source(cognates_path, stdin)?;
-    let sets = parse_cognates_tsv(&contents, &source_name, &program.inventory, export.spaced)?;
+    let sets = parse_cognates_tsv(
+        &contents,
+        &source_name,
+        &program.inventory,
+        export.spaced,
+        None,
+    )?;
     let weights = DistanceWeights::default();
     let alignments: Vec<_> = sets
         .iter()
@@ -495,8 +502,22 @@ fn reconstruct_command<R: BufRead>(
         program.dialect_tree.as_ref()
     };
 
-    if from_stage.is_some() && guided_tree.is_none() {
-        return Err(CliError::ReconstructFromStageRequiresGuided);
+    if guided_tree.is_none() {
+        if from_stage.is_some() {
+            return Err(CliError::ReconstructGuidedOnlyOption(
+                "--from-stage".to_owned(),
+            ));
+        }
+        if no_refine {
+            return Err(CliError::ReconstructGuidedOnlyOption(
+                "--no-refine".to_owned(),
+            ));
+        }
+        if ignore_stress {
+            return Err(CliError::ReconstructGuidedOnlyOption(
+                "--ignore-stress".to_owned(),
+            ));
+        }
     }
 
     let resolved_from = if let Some(tree) = guided_tree {
@@ -509,6 +530,7 @@ fn reconstruct_command<R: BufRead>(
         None
     };
 
+    let guided_validation = guided_tree.zip(resolved_from);
     let sets = load_cognate_sets(
         forms,
         cognates_path,
@@ -517,6 +539,7 @@ fn reconstruct_command<R: BufRead>(
         PositionalCommand::Reconstruct {
             require_labels: guided_tree.is_some(),
         },
+        guided_validation,
         stdin,
     )?;
 
@@ -562,6 +585,7 @@ fn load_cognate_sets<R: BufRead>(
     inventory: &Inventory,
     spaced: bool,
     mode: PositionalCommand,
+    guided_stages: Option<(&DialectTree, &str)>,
     stdin: &mut R,
 ) -> Result<Vec<CognateSet>, CliError> {
     if !forms.is_empty() {
@@ -573,7 +597,7 @@ fn load_cognate_sets<R: BufRead>(
         Some(path) => read_source(path, stdin)?,
         None => ("stdin".to_owned(), read_stdin_string(stdin)?),
     };
-    parse_cognates_tsv(&contents, &source_name, inventory, spaced)
+    parse_cognates_tsv(&contents, &source_name, inventory, spaced, guided_stages)
 }
 
 fn read_stdin_string<R: BufRead>(stdin: &mut R) -> Result<String, CliError> {
@@ -750,6 +774,7 @@ fn parse_cognates_tsv(
     path: &str,
     inventory: &Inventory,
     spaced: bool,
+    guided_stages: Option<(&DialectTree, &str)>,
 ) -> Result<Vec<CognateSet>, CliError> {
     let table = parse_tsv_rows(input, path)?;
     if table.headers.first().copied() != Some("id") || table.headers.len() < 3 {
@@ -762,6 +787,24 @@ fn parse_cognates_tsv(
     }
 
     let varieties = &table.headers[1..];
+    if let Some((tree, resolved_from)) = guided_stages {
+        for &stage_id in varieties {
+            let Some(ancestry) = tree.ancestry(stage_id) else {
+                return Err(CliError::InvalidTable {
+                    path: path.to_owned(),
+                    line: table.header_line,
+                    message: format!("unknown stage {stage_id:?} in dialect tree"),
+                });
+            };
+            if !ancestry.contains(&resolved_from) {
+                return Err(CliError::InvalidTable {
+                    path: path.to_owned(),
+                    line: table.header_line,
+                    message: format!("stage {stage_id:?} is not a descendant of {resolved_from:?}"),
+                });
+            }
+        }
+    }
     let mut seen_ids = BTreeSet::new();
     let mut sets = Vec::with_capacity(table.rows.len());
     for (line_num, cells) in table.rows {
@@ -1521,7 +1564,8 @@ stage ionic "Ionic Greek" from proto_greek {
                 .contains("mode: parsimony")
         );
 
-        // 3. `--from-stage` rejected with `--no-rules` and on flat rules; `--top 0` rejected.
+        // 3. Guided-only options (`--from-stage`, `--no-refine`, `--ignore-stress`) rejected with
+        // `--no-rules` and on flat rules; `--top 0` rejected; guided TSV header validated.
         let from_no_rules = Cli::try_parse_from([
             "phonengine",
             "reconstruct",
@@ -1535,7 +1579,36 @@ stage ionic "Ionic Greek" from proto_greek {
         .expect("valid args");
         assert!(matches!(
             execute(from_no_rules, &mut Cursor::new(b""), &mut Vec::new()),
-            Err(CliError::ReconstructFromStageRequiresGuided)
+            Err(CliError::ReconstructGuidedOnlyOption(ref flag)) if flag == "--from-stage"
+        ));
+
+        let no_refine_with_no_rules = Cli::try_parse_from([
+            "phonengine",
+            "reconstruct",
+            tree_arg,
+            "--no-rules",
+            "--no-refine",
+            "raːs",
+            "reːs",
+        ])
+        .expect("valid args");
+        assert!(matches!(
+            execute(no_refine_with_no_rules, &mut Cursor::new(b""), &mut Vec::new()),
+            Err(CliError::ReconstructGuidedOnlyOption(ref flag)) if flag == "--no-refine"
+        ));
+
+        let ignore_stress_flat = Cli::try_parse_from([
+            "phonengine",
+            "reconstruct",
+            flat_arg,
+            "--ignore-stress",
+            "vita",
+            "vida",
+        ])
+        .expect("valid args");
+        assert!(matches!(
+            execute(ignore_stress_flat, &mut Cursor::new(b""), &mut Vec::new()),
+            Err(CliError::ReconstructGuidedOnlyOption(ref flag)) if flag == "--ignore-stress"
         ));
 
         let from_flat = Cli::try_parse_from([
@@ -1550,7 +1623,47 @@ stage ionic "Ionic Greek" from proto_greek {
         .expect("valid args");
         assert!(matches!(
             execute(from_flat, &mut Cursor::new(b""), &mut Vec::new()),
-            Err(CliError::ReconstructFromStageRequiresGuided)
+            Err(CliError::ReconstructGuidedOnlyOption(ref flag)) if flag == "--from-stage"
+        ));
+
+        // Guided TSV header validates stage names and subtree membership with line numbers.
+        let bad_guided_tsv =
+            Cli::try_parse_from(["phonengine", "reconstruct", tree_arg, "--cognates", "-"])
+                .expect("valid args");
+        assert!(matches!(
+            execute(
+                bad_guided_tsv,
+                &mut Cursor::new("id\tattic\tionic_typo\nw\traːs\treːs\n".as_bytes()),
+                &mut Vec::new(),
+            ),
+            Err(CliError::InvalidTable {
+                ref path,
+                line: 1,
+                ref message,
+            }) if path == "stdin" && message.contains("unknown stage \"ionic_typo\"")
+        ));
+
+        let non_desc_tsv = Cli::try_parse_from([
+            "phonengine",
+            "reconstruct",
+            tree_arg,
+            "--from-stage",
+            "attic",
+            "--cognates",
+            "-",
+        ])
+        .expect("valid args");
+        assert!(matches!(
+            execute(
+                non_desc_tsv,
+                &mut Cursor::new("id\tattic\tionic\nw\traːs\treːs\n".as_bytes()),
+                &mut Vec::new(),
+            ),
+            Err(CliError::InvalidTable {
+                ref path,
+                line: 1,
+                ref message,
+            }) if path == "stdin" && message.contains("not a descendant")
         ));
 
         let top_zero = Cli::try_parse_from([

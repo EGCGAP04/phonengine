@@ -248,6 +248,13 @@ pub enum EngineError {
         /// Requested stage identifier outside the `from_stage` subtree.
         target_stage: String,
     },
+    /// Context matching with alpha variables exceeded [`MAX_CONTEXT_STATES`](crate::engine::MAX_CONTEXT_STATES).
+    ContextStateLimitExceeded {
+        /// Identifier of the rule whose context matching exceeded the state budget.
+        rule_id: String,
+        /// Maximum allowed DP binding states per context layer.
+        limit: usize,
+    },
     /// Defensive error if rule invariants are violated during evaluation.
     InvalidRule(RuleError),
     /// An error raised while evaluating the rules of a dialect stage.
@@ -277,6 +284,10 @@ impl fmt::Display for EngineError {
             } => write!(
                 f,
                 "dialect stage {target_stage:?} is not a descendant of {from_stage:?}"
+            ),
+            Self::ContextStateLimitExceeded { rule_id, limit } => write!(
+                f,
+                "rule {rule_id:?}: alpha-variable context matching exceeded maximum of {limit} DP states"
             ),
             Self::InvalidRule(err) => write!(f, "invalid rule: {err}"),
             Self::StageFailed { stage_id, source } => write!(f, "stage {stage_id:?}: {source}"),
@@ -339,8 +350,8 @@ mod tests {
             },
             RuleError::TooManyVariables {
                 rule_id: "R_VAR".to_owned(),
-                count: 9,
-                max: 8,
+                count: 5,
+                max: 4,
             },
         ];
         for err in errors {
@@ -392,6 +403,10 @@ mod tests {
                 from_stage: "west".to_owned(),
                 target_stage: "east".to_owned(),
             },
+            EngineError::ContextStateLimitExceeded {
+                rule_id: "R_CTX".to_owned(),
+                limit: 4096,
+            },
             EngineError::InvalidRule(RuleError::EmptyId),
         ];
         for err in &errors {
@@ -399,7 +414,7 @@ mod tests {
         }
         assert!(errors[0].to_string().starts_with("rule \"R_MUT\": "));
         assert!(errors[1].to_string().starts_with("rule \"R_LIT\": "));
-        let as_dyn: &dyn Error = &errors[4];
+        let as_dyn: &dyn Error = &errors[5];
         assert!(as_dyn.source().is_some());
     }
 

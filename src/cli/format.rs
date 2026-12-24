@@ -265,9 +265,14 @@ fn format_reconstruct_text(guided: bool, batch: &BatchReconstruction, spaced: bo
         }
 
         if res.discarded_candidates > 0 {
+            let cand_label = if res.discarded_candidates == 1 {
+                "candidate"
+            } else {
+                "candidates"
+            };
             let _ = writeln!(
                 out,
-                "  (discarded {} candidates due to derivation errors)",
+                "  (discarded {} {cand_label} due to derivation errors)",
                 res.discarded_candidates
             );
         }
@@ -283,9 +288,14 @@ fn format_reconstruct_text(guided: bool, batch: &BatchReconstruction, spaced: bo
             batch.exact_matches, batch.total_sets, batch.total_distance
         );
     } else {
+        let set_label = if batch.total_sets == 1 {
+            "cognate set"
+        } else {
+            "cognate sets"
+        };
         let _ = writeln!(
             out,
-            "Summary: {} cognate sets reconstructed, total parsimony cost: {}",
+            "Summary: {} {set_label} reconstructed, total parsimony cost: {}",
             batch.total_sets, batch.total_distance
         );
     }
@@ -314,10 +324,7 @@ fn format_reconstruct_markdown(guided: bool, batch: &BatchReconstruction, spaced
 
         if res.candidates.is_empty() {
             out.push_str("_No valid candidates._\n\n");
-            continue;
-        }
-
-        if guided {
+        } else if guided {
             out.push_str(
                 "| Rank | Proto | Distance | Matched | Parsimony | Refined |\n| --- | --- | --- | --- | --- | --- |\n",
             );
@@ -333,6 +340,7 @@ fn format_reconstruct_markdown(guided: bool, batch: &BatchReconstruction, spaced
                     );
                 }
             }
+            out.push('\n');
         } else {
             out.push_str("| Rank | Proto | Parsimony |\n| --- | --- | --- |\n");
             for (c_idx, cand) in res.candidates.iter().enumerate() {
@@ -340,8 +348,21 @@ fn format_reconstruct_markdown(guided: bool, batch: &BatchReconstruction, spaced
                 let proto = escape_markdown_cell(&format_word(&cand.proto, spaced));
                 let _ = writeln!(out, "| {rank} | *{proto} | {} |", cand.parsimony_cost);
             }
+            out.push('\n');
         }
-        out.push('\n');
+
+        if res.discarded_candidates > 0 {
+            let cand_label = if res.discarded_candidates == 1 {
+                "candidate"
+            } else {
+                "candidates"
+            };
+            let _ = writeln!(
+                out,
+                "_Discarded {} {cand_label} due to derivation errors._\n",
+                res.discarded_candidates
+            );
+        }
     }
 
     out.push_str("## Summary\n\n| Metric | Value |\n| --- | --- |\n");
@@ -2021,7 +2042,7 @@ mod tests {
             "Input  out\n-----  ---\nn\u{0325}a     a\nba     a\n"
         );
 
-        // `format_reconstruct` covers guided and parsimony modes across all 3 formats.
+        // `format_reconstruct` covers parsimony, guided, and all-discarded modes across all 3 formats.
         let rec_batch = phonengine::reconstruct_batch_parsimony(
             std::slice::from_ref(&set),
             &inv,
@@ -2030,7 +2051,7 @@ mod tests {
         let rec_text =
             format_reconstruct(false, None, false, &rec_batch, false, OutputFormat::Text);
         assert!(rec_text.contains("life (mode: parsimony, alignment cost: 30)"));
-        assert!(rec_text.contains("Summary: 1 cognate sets reconstructed"));
+        assert!(rec_text.contains("Summary: 1 cognate set reconstructed"));
         let rec_md = format_reconstruct(
             false,
             None,
@@ -2045,6 +2066,71 @@ mod tests {
         assert!(rec_json.contains("\"command\": \"reconstruct\""));
         assert!(rec_json.contains("\"mode\": \"parsimony\""));
         assert!(rec_json.contains("\"verification\": null"));
+
+        // Guided mode with `candidates.is_empty()` and `discarded_candidates == 1`.
+        let always_fail = Rule::new(
+            "fail_all",
+            "any > z",
+            vec![Pattern::Features(phonengine::FeaturePattern::new())],
+            vec![ReplacementItem::Literal("z".to_owned())],
+            vec![],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        let fail_tree = DialectTree::new(vec![
+            DialectNode::new("root", "Root", None, vec![]),
+            DialectNode::new("d1", "D1", Some("root".to_owned()), vec![always_fail]),
+            DialectNode::new("d2", "D2", Some("root".to_owned()), vec![]),
+        ])?;
+        let fail_set = CognateSet::new(
+            "broken",
+            BTreeMap::from([
+                ("d1".to_owned(), Word::from_spaced("v ˈi", &inv)?),
+                ("d2".to_owned(), Word::from_spaced("v ˈi", &inv)?),
+            ]),
+        )?;
+        let discarded_batch = phonengine::reconstruct_batch_guided(
+            &[fail_set],
+            &fail_tree,
+            &inv,
+            None,
+            &phonengine::ReconstructConfig {
+                allow_epenthesis: false,
+                beam_width: 1,
+                top_candidates_per_column: 1,
+                ..phonengine::ReconstructConfig::default()
+            },
+        )?;
+        let disc_text = format_reconstruct(
+            true,
+            Some("root"),
+            false,
+            &discarded_batch,
+            false,
+            OutputFormat::Text,
+        );
+        assert!(disc_text.contains("  (no valid candidates)"));
+        assert!(disc_text.contains("  (discarded 1 candidate due to derivation errors)"));
+        let disc_md = format_reconstruct(
+            true,
+            Some("root"),
+            false,
+            &discarded_batch,
+            false,
+            OutputFormat::Markdown,
+        );
+        assert!(disc_md.contains("_No valid candidates._"));
+        assert!(disc_md.contains("_Discarded 1 candidate due to derivation errors._"));
+        let disc_json = format_reconstruct(
+            true,
+            Some("root"),
+            false,
+            &discarded_batch,
+            false,
+            OutputFormat::Json,
+        );
+        assert!(disc_json.contains("\"discarded_candidates\": 1"));
+        assert!(disc_json.contains("\"candidates\": []"));
         Ok(())
     }
 }

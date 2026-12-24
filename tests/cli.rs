@@ -1406,4 +1406,152 @@ fn reconstruct_command_supports_guided_parsimony_intermediate_and_all_formats() 
     );
     assert_eq!(from_with_no_rules.status.code(), Some(1));
     assert!(stderr_str(&from_with_no_rules).contains("--from-stage"));
+
+    let no_refine_with_no_rules = run_cli(
+        &[
+            "reconstruct",
+            rules,
+            "--no-rules",
+            "--no-refine",
+            "vˈiə",
+            "vˈita",
+        ],
+        None,
+    );
+    assert_eq!(no_refine_with_no_rules.status.code(), Some(1));
+    assert!(stderr_str(&no_refine_with_no_rules).contains("--no-refine"));
+
+    let ignore_stress_with_no_rules = run_cli(
+        &[
+            "reconstruct",
+            rules,
+            "--no-rules",
+            "--ignore-stress",
+            "vˈiə",
+            "vˈita",
+        ],
+        None,
+    );
+    assert_eq!(ignore_stress_with_no_rules.status.code(), Some(1));
+    assert!(stderr_str(&ignore_stress_with_no_rules).contains("--ignore-stress"));
+
+    let too_few_rec = run_cli(&["reconstruct", rules, "french=vˈiə"], None);
+    assert_eq!(too_few_rec.status.code(), Some(1));
+    assert!(stderr_str(&too_few_rec).contains("at least 2"));
+
+    let dup_var_rec = run_cli(&["reconstruct", rules, "french=vˈiə", "french=vˈiə"], None);
+    assert_eq!(dup_var_rec.status.code(), Some(1));
+    assert!(stderr_str(&dup_var_rec).contains("more than once"));
+
+    // 5. Additional CLI coverage: `--spaced`, `--no-refine`, `--ignore-stress`, TSV via stdin,
+    // guided TSV header errors, flat auto-parsimony, and partial `compare` skipping a broken branch.
+    let spaced_rec = run_cli(
+        &[
+            "reconstruct",
+            rules,
+            "--spaced",
+            "--top",
+            "1",
+            "french=v ˈi ə",
+            "italian=v ˈi t a",
+            "spanish=v ˈi d a",
+        ],
+        None,
+    );
+    assert!(
+        spaced_rec.status.success(),
+        "stderr: {}",
+        stderr_str(&spaced_rec)
+    );
+    assert!(stdout_str(&spaced_rec).contains("1. *v ˈiː t a"));
+
+    // `--no-refine` on `stone` skips local refinement (no candidate marked `refined`).
+    let no_refine_stone = run_cli(
+        &[
+            "reconstruct",
+            rules,
+            "--no-refine",
+            "--top",
+            "2",
+            "french=pjˈɛrə",
+            "italian=pjˈɛtra",
+            "spanish=pjˈedra",
+        ],
+        None,
+    );
+    assert!(no_refine_stone.status.success());
+    assert!(!stdout_str(&no_refine_stone).contains("refined"));
+
+    // `--ignore-stress` via stdin TSV on Greek proto_greek with shifted Doric stress.
+    let stdin_rec = run_cli(
+        &[
+            "reconstruct",
+            greek,
+            "--from-stage",
+            "proto_greek",
+            "--ignore-stress",
+            "--top",
+            "1",
+        ],
+        Some("id\tattic\tionic\tdoric\nregion\tkʰˈoːraː\tkʰˈoːreː\tkʰoːrˈaː\n"),
+    );
+    assert!(
+        stdin_rec.status.success(),
+        "stderr: {}",
+        stderr_str(&stdin_rec)
+    );
+    assert!(stdout_str(&stdin_rec).contains("Summary: 1/1 exact matches, total distance: 0"));
+
+    // Guided TSV header with unknown stage reports file and line 1.
+    let bad_header_rec = run_cli(
+        &["reconstruct", rules, "--cognates", "-"],
+        Some("id\tfrench\titalain\nlife\tvˈiə\tvˈita\n"),
+    );
+    assert_eq!(bad_header_rec.status.code(), Some(1));
+    let err = stderr_str(&bad_header_rec);
+    assert!(err.contains("at line 1") && err.contains("unknown stage \"italain\""));
+
+    // Flat rules file automatically runs parsimony reconstruction without `--no-rules`.
+    let dir = TempDir::new("rec_flat_and_partial_cmp");
+    let flat_path = dir.write_file("flat.phon", MVP_DSL);
+    let flat_rec = run_cli(
+        &[
+            "reconstruct",
+            flat_path.to_str().expect("utf8 path"),
+            "vita",
+            "vit",
+        ],
+        None,
+    );
+    assert!(
+        flat_rec.status.success(),
+        "stderr: {}",
+        stderr_str(&flat_rec)
+    );
+    let flat_out = stdout_str(&flat_rec);
+    assert!(flat_out.contains("mode: parsimony"));
+    assert!(flat_out.contains("1. *vita"));
+    assert!(flat_out.contains("Summary: 1 cognate set reconstructed"));
+
+    // Partial `compare` skips an unrequested broken branch.
+    let partial_tree_path = dir.write_file(
+        "partial.phon",
+        "segment a = [vowel, low, central]\nsegment e = [vowel, mid-high, front]\nstage root {}\nstage good from root {\n  rule r1:\n    a > e\n}\nstage broken from root {\n  rule r_bad:\n    a > [+long]\n}\n",
+    );
+    let partial_cmp = run_cli(
+        &[
+            "compare",
+            partial_tree_path.to_str().expect("utf8 path"),
+            "--stages",
+            "good",
+            "a",
+        ],
+        None,
+    );
+    assert!(
+        partial_cmp.status.success(),
+        "stderr: {}",
+        stderr_str(&partial_cmp)
+    );
+    assert!(stdout_str(&partial_cmp).contains("a      e"));
 }

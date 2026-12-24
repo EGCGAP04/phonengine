@@ -12,6 +12,14 @@ use super::error::{EngineError, RuleError};
 use super::rule::{ApplicationMode, ContextElement, Environment, Pattern, ReplacementItem, Rule};
 use super::trace::{DerivationStep, DerivationTrace};
 
+/// Maximum total number of [`VarBindings`] states allowed across a single context DP layer when
+/// matching alpha variables in `Optional` / `ZeroOrMore` contexts.
+///
+/// Prevents unbounded memory/CPU consumption on untrusted rules with multi-valued enum variables
+/// (such as `Place`) over long inputs; exceeding this budget returns
+/// [`EngineError::ContextStateLimitExceeded`].
+pub const MAX_CONTEXT_STATES: usize = 4_096;
+
 /// Applies a single phonological `rule` to `word` using `inventory` without mutating inputs.
 ///
 /// Supports [`ApplicationMode::Simultaneous`], [`ApplicationMode::LeftToRight`], and
@@ -31,6 +39,8 @@ use super::trace::{DerivationStep, DerivationTrace};
 ///   [`ReplacementItem::LiteralWithStress`] symbol is missing from `inventory`.
 /// - [`EngineError::UnmappedFeatureBundle`] if a [`ReplacementItem::Mutate`] yields a bundle
 ///   absent from `inventory`.
+/// - [`EngineError::ContextStateLimitExceeded`] if alpha-variable DP context matching exceeds
+///   [`MAX_CONTEXT_STATES`].
 /// - [`EngineError::InvalidRule`] defensively if rule invariants are violated during evaluation.
 ///
 /// Rule-level errors carry the identifier of `rule`.
@@ -86,7 +96,7 @@ fn apply_simultaneous(
         let initial = VarBindings::new();
         for pos in 0..=snapshot.len() {
             if let Some(bindings) =
-                match_environments(snapshot, pos, pos, rule.environments(), &initial)
+                match_environments(rule.id(), snapshot, pos, pos, rule.environments(), &initial)?
             {
                 append_replacement(&mut output, rule, &[], &bindings, inventory)?;
             }
@@ -102,8 +112,14 @@ fn apply_simultaneous(
         let end = pos + target.len();
         if end <= snapshot.len()
             && let Some(target_bindings) = match_target(&snapshot[pos..end], target)
-            && let Some(bindings) =
-                match_environments(snapshot, pos, end, rule.environments(), &target_bindings)
+            && let Some(bindings) = match_environments(
+                rule.id(),
+                snapshot,
+                pos,
+                end,
+                rule.environments(),
+                &target_bindings,
+            )?
         {
             let matched = &snapshot[pos..end];
             append_replacement(&mut output, rule, matched, &bindings, inventory)?;
@@ -130,7 +146,7 @@ fn apply_left_to_right(
         let mut pos = 0;
         loop {
             let inserted_len = if let Some(bindings) =
-                match_environments(&current, pos, pos, rule.environments(), &initial)
+                match_environments(rule.id(), &current, pos, pos, rule.environments(), &initial)?
             {
                 let repl = build_replacement(rule, &[], &bindings, inventory)?;
                 let len = repl.len();
@@ -151,8 +167,14 @@ fn apply_left_to_right(
     while pos + target.len() <= current.len() {
         let end = pos + target.len();
         if let Some(target_bindings) = match_target(&current[pos..end], target)
-            && let Some(bindings) =
-                match_environments(&current, pos, end, rule.environments(), &target_bindings)
+            && let Some(bindings) = match_environments(
+                rule.id(),
+                &current,
+                pos,
+                end,
+                rule.environments(),
+                &target_bindings,
+            )?
         {
             let repl = build_replacement(rule, &current[pos..end], &bindings, inventory)?;
             let repl_len = repl.len();
@@ -179,7 +201,7 @@ fn apply_right_to_left(
         let mut pos = current.len();
         loop {
             if let Some(bindings) =
-                match_environments(&current, pos, pos, rule.environments(), &initial)
+                match_environments(rule.id(), &current, pos, pos, rule.environments(), &initial)?
             {
                 let repl = build_replacement(rule, &[], &bindings, inventory)?;
                 current.splice(pos..pos, repl);
@@ -196,8 +218,14 @@ fn apply_right_to_left(
     while end >= target.len() {
         let start = end - target.len();
         if let Some(target_bindings) = match_target(&current[start..end], target)
-            && let Some(bindings) =
-                match_environments(&current, start, end, rule.environments(), &target_bindings)
+            && let Some(bindings) = match_environments(
+                rule.id(),
+                &current,
+                start,
+                end,
+                rule.environments(),
+                &target_bindings,
+            )?
         {
             let repl = build_replacement(rule, &current[start..end], &bindings, inventory)?;
             current.splice(start..end, repl);
@@ -224,26 +252,28 @@ fn match_target(slice: &[Segment], target: &[Pattern]) -> Option<VarBindings> {
 }
 
 fn match_environments(
+    rule_id: &str,
     snapshot: &[Segment],
     start: usize,
     end: usize,
     environments: &[Environment],
     initial_bindings: &VarBindings,
-) -> Option<VarBindings> {
+) -> Result<Option<VarBindings>, EngineError> {
     if environments.is_empty() {
-        return Some(initial_bindings.clone());
+        return Ok(Some(initial_bindings.clone()));
     }
     for env in environments {
-        let left_candidates = match_left_context(snapshot, start, &env.left, initial_bindings);
+        let left_candidates =
+            match_left_context(rule_id, snapshot, start, &env.left, initial_bindings)?;
         for left_bindings in left_candidates {
             if let Some(final_bindings) =
-                match_right_context(snapshot, end, &env.right, &left_bindings)
+                match_right_context(rule_id, snapshot, end, &env.right, &left_bindings)?
             {
-                return Some(final_bindings);
+                return Ok(Some(final_bindings));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 fn context_has_unbound_vars(context: &[ContextElement], bindings: &VarBindings) -> bool {
@@ -382,30 +412,36 @@ fn match_right_fast(
     boundary_reached || reachable.iter().any(|&flag| flag)
 }
 
+/// Inserts `(bindings, key)` into `slot` keeping the lexicographically smallest key, returning
+/// `true` if a new `VarBindings` entry was inserted.
 fn insert_dp_state(
     slot: &mut BTreeMap<VarBindings, Vec<usize>>,
     bindings: VarBindings,
     key: Vec<usize>,
-) {
+) -> bool {
     match slot.get_mut(&bindings) {
         Some(existing_key) => {
             if key < *existing_key {
                 *existing_key = key;
             }
+            false
         }
         None => {
             slot.insert(bindings, key);
+            true
         }
     }
 }
 
 fn step_pattern_states(
+    rule_id: &str,
     source: &BTreeMap<VarBindings, Vec<usize>>,
     dest: &mut BTreeMap<VarBindings, Vec<usize>>,
+    total_states: &mut usize,
     pat: &Pattern,
     seg: &Segment,
     focus_dist: usize,
-) {
+) -> Result<(), EngineError> {
     for (bindings, key) in source {
         let mut trial = bindings.clone();
         if pat.matches_with_bindings(seg, &mut trial) {
@@ -413,26 +449,38 @@ fn step_pattern_states(
             if trial.len() > bindings.len() {
                 next_key.push(focus_dist);
             }
-            insert_dp_state(dest, trial, next_key);
+            if insert_dp_state(dest, trial, next_key) {
+                *total_states += 1;
+                if *total_states > MAX_CONTEXT_STATES {
+                    return Err(EngineError::ContextStateLimitExceeded {
+                        rule_id: rule_id.to_owned(),
+                        limit: MAX_CONTEXT_STATES,
+                    });
+                }
+            }
         }
     }
+    Ok(())
 }
 
 fn match_left_context(
+    rule_id: &str,
     snapshot: &[Segment],
     start: usize,
     left: &[ContextElement],
     initial_bindings: &VarBindings,
-) -> Vec<VarBindings> {
+) -> Result<Vec<VarBindings>, EngineError> {
     if left.is_empty() {
-        return vec![initial_bindings.clone()];
+        return Ok(vec![initial_bindings.clone()]);
     }
     if !context_has_unbound_vars(left, initial_bindings) {
-        return if match_left_fast(snapshot, start, left, initial_bindings) {
-            vec![initial_bindings.clone()]
-        } else {
-            Vec::new()
-        };
+        return Ok(
+            if match_left_fast(snapshot, start, left, initial_bindings) {
+                vec![initial_bindings.clone()]
+            } else {
+                Vec::new()
+            },
+        );
     }
 
     let n = snapshot.len();
@@ -443,12 +491,12 @@ fn match_left_context(
 
     for elem in left.iter().rev() {
         if boundary_reached {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         match elem {
             ContextElement::WordBoundary => {
                 if reachable[0].is_empty() {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 }
                 boundary_bindings = std::mem::take(&mut reachable[0]);
                 for slot in &mut reachable {
@@ -458,42 +506,49 @@ fn match_left_context(
             }
             ContextElement::Segment(pat) => {
                 let mut next: Vec<BTreeMap<VarBindings, Vec<usize>>> = vec![BTreeMap::new(); n + 1];
+                let mut total_states = 0_usize;
                 for idx in 1..=n {
                     if reachable[idx].is_empty() {
                         continue;
                     }
                     let dist = start.saturating_sub(idx);
                     step_pattern_states(
+                        rule_id,
                         &reachable[idx],
                         &mut next[idx - 1],
+                        &mut total_states,
                         pat,
                         &snapshot[idx - 1],
                         dist,
-                    );
+                    )?;
                 }
-                if next.iter().all(BTreeMap::is_empty) {
-                    return Vec::new();
+                if total_states == 0 {
+                    return Ok(Vec::new());
                 }
                 reachable = next;
             }
             ContextElement::Optional(pat) => {
                 let mut next = reachable.clone();
+                let mut total_states: usize = next.iter().map(BTreeMap::len).sum();
                 for idx in 1..=n {
                     if reachable[idx].is_empty() {
                         continue;
                     }
                     let dist = start.saturating_sub(idx);
                     step_pattern_states(
+                        rule_id,
                         &reachable[idx],
                         &mut next[idx - 1],
+                        &mut total_states,
                         pat,
                         &snapshot[idx - 1],
                         dist,
-                    );
+                    )?;
                 }
                 reachable = next;
             }
             ContextElement::ZeroOrMore(pat) => {
+                let mut total_states: usize = reachable.iter().map(BTreeMap::len).sum();
                 for idx in (1..=n).rev() {
                     if reachable[idx].is_empty() {
                         continue;
@@ -501,12 +556,14 @@ fn match_left_context(
                     let dist = start.saturating_sub(idx);
                     let current_slot = reachable[idx].clone();
                     step_pattern_states(
+                        rule_id,
                         &current_slot,
                         &mut reachable[idx - 1],
+                        &mut total_states,
                         pat,
                         &snapshot[idx - 1],
                         dist,
-                    );
+                    )?;
                 }
             }
         }
@@ -529,21 +586,22 @@ fn match_left_context(
         .map(|(bindings, key)| (key, bindings))
         .collect();
     ranked.sort();
-    ranked.into_iter().map(|(_, bindings)| bindings).collect()
+    Ok(ranked.into_iter().map(|(_, bindings)| bindings).collect())
 }
 
 fn match_right_context(
+    rule_id: &str,
     snapshot: &[Segment],
     end: usize,
     right: &[ContextElement],
     initial_bindings: &VarBindings,
-) -> Option<VarBindings> {
+) -> Result<Option<VarBindings>, EngineError> {
     if right.is_empty() {
-        return Some(initial_bindings.clone());
+        return Ok(Some(initial_bindings.clone()));
     }
     if !context_has_unbound_vars(right, initial_bindings) {
-        return match_right_fast(snapshot, end, right, initial_bindings)
-            .then(|| initial_bindings.clone());
+        return Ok(match_right_fast(snapshot, end, right, initial_bindings)
+            .then(|| initial_bindings.clone()));
     }
 
     let n = snapshot.len();
@@ -554,12 +612,12 @@ fn match_right_context(
 
     for elem in right {
         if boundary_reached {
-            return None;
+            return Ok(None);
         }
         match elem {
             ContextElement::WordBoundary => {
                 if reachable[n].is_empty() {
-                    return None;
+                    return Ok(None);
                 }
                 boundary_bindings = std::mem::take(&mut reachable[n]);
                 for slot in &mut reachable {
@@ -569,42 +627,49 @@ fn match_right_context(
             }
             ContextElement::Segment(pat) => {
                 let mut next: Vec<BTreeMap<VarBindings, Vec<usize>>> = vec![BTreeMap::new(); n + 1];
+                let mut total_states = 0_usize;
                 for idx in 0..n {
                     if reachable[idx].is_empty() {
                         continue;
                     }
                     let dist = idx.saturating_sub(end);
                     step_pattern_states(
+                        rule_id,
                         &reachable[idx],
                         &mut next[idx + 1],
+                        &mut total_states,
                         pat,
                         &snapshot[idx],
                         dist,
-                    );
+                    )?;
                 }
-                if next.iter().all(BTreeMap::is_empty) {
-                    return None;
+                if total_states == 0 {
+                    return Ok(None);
                 }
                 reachable = next;
             }
             ContextElement::Optional(pat) => {
                 let mut next = reachable.clone();
+                let mut total_states: usize = next.iter().map(BTreeMap::len).sum();
                 for idx in 0..n {
                     if reachable[idx].is_empty() {
                         continue;
                     }
                     let dist = idx.saturating_sub(end);
                     step_pattern_states(
+                        rule_id,
                         &reachable[idx],
                         &mut next[idx + 1],
+                        &mut total_states,
                         pat,
                         &snapshot[idx],
                         dist,
-                    );
+                    )?;
                 }
                 reachable = next;
             }
             ContextElement::ZeroOrMore(pat) => {
+                let mut total_states: usize = reachable.iter().map(BTreeMap::len).sum();
                 for idx in 0..n {
                     if reachable[idx].is_empty() {
                         continue;
@@ -612,12 +677,14 @@ fn match_right_context(
                     let dist = idx.saturating_sub(end);
                     let current_slot = reachable[idx].clone();
                     step_pattern_states(
+                        rule_id,
                         &current_slot,
                         &mut reachable[idx + 1],
+                        &mut total_states,
                         pat,
                         &snapshot[idx],
                         dist,
-                    );
+                    )?;
                 }
             }
         }
@@ -635,11 +702,11 @@ fn match_right_context(
         merged
     };
 
-    final_map
+    Ok(final_map
         .into_iter()
         .map(|(bindings, key)| (key, bindings))
         .min()
-        .map(|(_, bindings)| bindings)
+        .map(|(_, bindings)| bindings))
 }
 
 fn build_replacement(
@@ -1912,6 +1979,79 @@ mod tests {
         assert_eq!(
             apply_rule(&Word::from_spaced("p a p r a", &inv)?, &opt_rtl, &inv)?.to_spaced(),
             "p e p r e"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn context_state_limit_caps_multivalued_variable_blowup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::engine::{ConstrainedPattern, PatternBase};
+        use crate::phonology::{FeatureField, FeatureVar};
+
+        let mut inv = Inventory::new();
+        let places = [
+            ("p", Place::Bilabial),
+            ("f", Place::Labiodental),
+            ("θ", Place::Dental),
+            ("t", Place::Alveolar),
+            ("ʃ", Place::Postalveolar),
+            ("c", Place::Palatal),
+            ("k", Place::Velar),
+            ("q", Place::Uvular),
+            ("ħ", Place::Pharyngeal),
+            ("ʔ", Place::Glottal),
+        ];
+        for (sym, place) in places {
+            inv.insert(sym, FeatureBundle::consonant(Manner::Stop, place, false))?;
+        }
+        inv.insert(
+            "a",
+            FeatureBundle::vowel(Height::Low, Backness::Central, false),
+        )?;
+        inv.insert(
+            "e",
+            FeatureBundle::vowel(Height::MidHigh, Backness::Front, false),
+        )?;
+
+        // 4 distinct `Place` variables interleaved with `ZeroOrMore` is allowed by
+        // `MAX_RULE_VARIABLES = 4`, but on a 25-segment word with all 10 places it would explode
+        // without `MAX_CONTEXT_STATES`.
+        let any_stop = Pattern::Features(FeaturePattern::new().with_manner(Manner::Stop));
+        let mut right = Vec::new();
+        for name in ["p1", "p2", "p3", "p4"] {
+            right.push(ContextElement::ZeroOrMore(any_stop.clone()));
+            right.push(ContextElement::Segment(Pattern::Constrained(
+                ConstrainedPattern::new(PatternBase::Features(
+                    FeaturePattern::new().with_manner(Manner::Stop),
+                ))
+                .with_var(FeatureVar::same(FeatureField::Place, name)),
+            )));
+        }
+        let rule = Rule::new(
+            "R_STATE_BUDGET",
+            "Pathological 4-place rule",
+            vec![Pattern::Literal("a".to_owned())],
+            vec![ReplacementItem::Literal("e".to_owned())],
+            vec![],
+            right,
+            ApplicationMode::Simultaneous,
+        )?;
+
+        let mut tokens = vec!["a"];
+        for _ in 0..3 {
+            for (sym, _) in places {
+                tokens.push(sym);
+            }
+        }
+        let word = Word::from_spaced(&tokens.join(" "), &inv)?;
+        let err = apply_rule(&word, &rule, &inv);
+        assert_eq!(
+            err,
+            Err(EngineError::ContextStateLimitExceeded {
+                rule_id: "R_STATE_BUDGET".to_owned(),
+                limit: MAX_CONTEXT_STATES,
+            })
         );
         Ok(())
     }
