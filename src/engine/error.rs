@@ -252,7 +252,7 @@ pub enum EngineError {
     ContextStateLimitExceeded {
         /// Identifier of the rule whose context matching exceeded the state budget.
         rule_id: String,
-        /// Maximum allowed DP binding states per context layer.
+        /// Maximum cumulative DP binding states allowed per environment evaluation.
         limit: usize,
     },
     /// Defensive error if rule invariants are violated during evaluation.

@@ -1689,4 +1689,136 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn guided_parsimony_cost_uses_single_alignment_scale_for_beam_candidates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let inv = sample_inventory()?;
+        // Nested tree where Sankoff cost differs from flat pairwise-alignment sum:
+        // `proto -> mid -> { l1, l2 }` and `proto -> l3`.
+        // For `l1 = p a`, `l2 = p a`, `l3 = t a`:
+        // - Sankoff gives `*t a` cost `3` (`proto(t) -> mid(p)` = 3, `proto(t) -> l3(t)` = 0),
+        // - Flat pairwise alignment sum gives `*t a` cost `6` (`3 + 3 + 0`).
+        let tree = DialectTree::new(vec![
+            DialectNode::new("proto", "Proto", None, vec![]),
+            DialectNode::new("mid", "Mid", Some("proto".to_owned()), vec![]),
+            DialectNode::new("l1", "L1", Some("mid".to_owned()), vec![]),
+            DialectNode::new("l2", "L2", Some("mid".to_owned()), vec![]),
+            DialectNode::new("l3", "L3", Some("proto".to_owned()), vec![]),
+        ])?;
+        let set = CognateSet::new(
+            "nested_scale",
+            BTreeMap::from([
+                ("l1".to_owned(), Word::from_spaced("p a", &inv)?),
+                ("l2".to_owned(), Word::from_spaced("p a", &inv)?),
+                ("l3".to_owned(), Word::from_spaced("t a", &inv)?),
+            ]),
+        )?;
+        let cfg = ReconstructConfig {
+            refine: false,
+            max_results: 10,
+            ..ReconstructConfig::default()
+        };
+        let rec = reconstruct_guided(&set, &tree, &inv, None, &cfg)?;
+        let eff_weights = effective_weights(&cfg);
+        assert!(rec.candidates.iter().all(|c| !c.refined));
+        for cand in &rec.candidates {
+            let expected = compute_alignment_parsimony(&cand.proto, &set, &eff_weights);
+            assert_eq!(
+                cand.parsimony_cost,
+                expected,
+                "beam candidate {} must use alignment parsimony scale",
+                cand.proto.to_spaced()
+            );
+        }
+        // Specifically verify `*t a` is present and carries alignment cost 6 (not Sankoff cost 3).
+        let ta = rec
+            .candidates
+            .iter()
+            .find(|c| c.proto.to_spaced() == "t a")
+            .ok_or("expected beam candidate `t a`")?;
+        let sankoff_t_cost = rec.columns[0]
+            .candidates
+            .iter()
+            .find(|c| c.segment.as_ref().is_some_and(|s| s.symbol == "t"))
+            .map(|c| c.cost)
+            .ok_or("expected column candidate `t`")?;
+        assert_ne!(
+            ta.parsimony_cost, sankoff_t_cost,
+            "test must distinguish Sankoff column cost from pairwise alignment parsimony"
+        );
+        assert_eq!(ta.parsimony_cost, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn parsimony_beam_pruning_prefers_longer_form_on_cost_ties()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let inv = sample_inventory()?;
+        // Column 0: `[a, a]` -> `a` (cost 0).
+        // Column 1: `[p, None]` -> `p` (cost 10) ties with `None` (cost 10).
+        // With `beam_width: 1`, beam pruning itself decides whether `"a p"` (len 2) or `"a"`
+        // (len 1) survives.
+        let set = CognateSet::new(
+            "beam_longer",
+            BTreeMap::from([
+                ("w1".to_owned(), Word::from_spaced("a p", &inv)?),
+                ("w2".to_owned(), Word::from_spaced("a", &inv)?),
+            ]),
+        )?;
+        let rec = reconstruct_parsimony(
+            &set,
+            &inv,
+            &ReconstructConfig {
+                top_candidates_per_column: 2,
+                beam_width: 1,
+                max_results: 1,
+                ..ReconstructConfig::default()
+            },
+        )?;
+        assert_eq!(
+            rec.best().map(|c| c.proto.to_spaced()).as_deref(),
+            Some("a p")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parsimony_non_empty_fallback_recovers_segment_when_all_columns_pick_none()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let inv = sample_inventory()?;
+        // With `a`, `p`, and empty word `""`, every alignment column has 1 segment and 2 gaps,
+        // so `None` (cost 10) strictly beats any segment (cost 20). With
+        // `top_candidates_per_column: 1`, every column selects only `None`, leaving the beam
+        // with only `""` and triggering `fallback_non_empty_parsimony`.
+        let set = CognateSet::new(
+            "all_none_fallback",
+            BTreeMap::from([
+                ("w1".to_owned(), Word::from_spaced("a", &inv)?),
+                ("w2".to_owned(), Word::from_spaced("p", &inv)?),
+                ("w3".to_owned(), Word::new(vec![])),
+            ]),
+        )?;
+        let rec = reconstruct_parsimony(
+            &set,
+            &inv,
+            &ReconstructConfig {
+                top_candidates_per_column: 1,
+                beam_width: 4,
+                max_results: 5,
+                allow_epenthesis: true,
+                ..ReconstructConfig::default()
+            },
+        )?;
+        assert!(!rec.columns.is_empty());
+        assert!(
+            rec.columns
+                .iter()
+                .all(|col| col.candidates.len() == 1 && col.candidates[0].segment.is_none())
+        );
+        let best = rec.best().ok_or("expected non-empty fallback candidate")?;
+        assert_eq!(best.proto.to_spaced(), "a");
+        assert_eq!(best.parsimony_cost, 30);
+        Ok(())
+    }
 }

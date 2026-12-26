@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Independent `MSRV check (1.88)` GitHub Actions job (`cargo +1.88.0 check --locked`) in `.github/workflows/ci.yml` without modifying the required `Build and test` job.
+- Regression tests covering French open/closed syllable outcomes (`tˈestam`, `fˈestam`, `pˈastam`, `pˈatrem`, `mˈatrem`) in `tests/examples.rs`, the five previously uncovered Milestone 7 reconstruction/engine behaviors (unified guided `parsimony_cost` scale, parsimony beam longer-form tie-breaking, non-empty parsimony fallback, left-context DP state budget, and `Optional` DP state budget), and cumulative left+right DP state budgeting.
+
+### Changed
+
+- Tightened `MAX_CONTEXT_STATES` in `src/engine/applier.rs` from a per-layer cap to a cumulative DP state budget across each `match_environments` evaluation so CPU and memory remain strictly bounded across multiple left-context bindings and repeated right-context layers, and updated `SPEC.md` accordingly.
+- Clarified in `SPEC.md` that guided reconstruction is a bounded deterministic heuristic that does not guarantee the global optimum (keeping total daughter loss as an example).
+
+### Fixed
+
+- Fixed French open/closed syllable ordering and contexts in `examples/latin_to_romance.phon` by moving `preconsonantal_s_loss` after `tonic_free_a_raising` and adding `| _ O L V` to `tonic_free_a_raising`.
+
 ## [0.4.0] - 2026-12-23
 
 Fourth release of PhonEngine covering Milestone 7 (`M7: Automated proto-form reconstruction`): deterministic tree-agnostic and `DialectTree`-guided automated proto-form reconstruction, ancestor-only partial tree derivation, bounded alpha-variable context matching, the `reconstruct` CLI subcommand, and deferred CLI/comparative improvements.
