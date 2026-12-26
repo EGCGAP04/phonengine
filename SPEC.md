@@ -85,11 +85,33 @@ mediante leyes fonéticas ordenadas hacia uno o más dialectos hijos.
   y devuelve `Result<(), InventoryError>`. Toda mutación por rasgos se resuelve mediante
   `Inventory::resolve(&bundle)`; si el resultado no existe en el inventario, devuelve
   `Err(EngineError::UnmappedFeatureBundle { rule_id, bundle })`.
+- **Estructura silábica (`src/phonology/syllable.rs`, Hito 8)**:
+  - Las sílabas **se calculan bajo demanda y no se almacenan en `Word`**: `Word` sigue siendo
+    `Vec<Segment>`, preservando `Eq`/`Ord` (claves de `BTreeMap`/`BTreeSet` en `reconstruct.rs`),
+    el viaje redondo `tokenize_word` ↔ `to_compact` y la coherencia tras cada reescritura.
+  - **Escala de sonoridad determinista** (`sonority_rank(bundle: &FeatureBundle) -> u8`):
+    `Stop` = `1`, `Affricate` = `2`, `Fricative` = `3`, `Nasal` = `4`, `Lateral` = `5`,
+    `Rhotic` = `5`, `Approximant` = `6`, `Vowel` = `7`.
+  - **Tipos públicos**:
+    - `SyllableWeight` (`Copy`, `Eq`, `Ord`): `Light`, `Heavy`.
+    - `SyllableMatch` (`Copy`, `Eq`, `Ord`, `Default`): `{ pub open: Option<bool>, pub weight: Option<SyllableWeight> }` con constructores `new()`, `with_open(bool)`, `with_weight(SyllableWeight)`, `is_any(&self) -> bool` y `matches(&self, syllable: Option<&Syllable>) -> bool` (si `!is_any()` y `syllable` es `None`, devuelve `false`).
+    - `OnsetSlot` (`Clone`, `Eq`, `Ord`): `Literal(String)`, `Features(FeaturePattern)` o `Class(BTreeSet<String>)`, con `matches(&self, segment: &Segment) -> bool`.
+    - `SyllableConfig` (`Clone`, `Eq`, `Default`): `{ pub allowed_onsets: Option<Vec<Vec<OnsetSlot>>>, pub coda_is_heavy: bool }` (`Default`: `allowed_onsets: None`, `coda_is_heavy: true`).
+    - `Syllable` (`Clone`, `Eq`): `{ pub onset: Range<usize>, pub nucleus: usize, pub coda: Range<usize>, pub weight: SyllableWeight }` con `span() -> Range<usize>`, `is_open() -> bool` (`coda.is_empty()`), `is_closed() -> bool`, `is_heavy() -> bool` y `is_light() -> bool`.
+    - `WordSyllables` (`Clone`, `Eq`): resultado de `syllabify(word: &Word, config: &SyllableConfig) -> WordSyllables`; expone `syllables() -> &[Syllable]`, `len()`, `is_empty()`, `syllable_of(index: usize) -> Option<&Syllable>`, `is_boundary(gap_index: usize) -> bool`, `boundaries() -> &[bool]` (longitud `word.len() + 1`), y formateadores de diagnóstico `to_compact(&Word) -> String` y `to_spaced(&Word) -> String` que insertan `.` entre sílabas.
+  - **Algoritmo determinista de silabificación (*Maximal Onset*)**:
+    1. **Núcleos**: todo segmento con `bundle.syllabic == true` (vocales y consonantes silábicas) constituye un núcleo silábico independiente; dos segmentos silábicos adyacentes forman hiato con frontera `.` entre sí. Si la palabra no tiene ningún segmento silábico (`""`, `p t`), `syllabify` devuelve `WordSyllables` vacío (`syllables.is_empty()`, ninguna frontera `.`).
+    2. **Bordes de palabra**: todas las consonantes anteriores al primer núcleo se adjuntan al ataque de la primera sílaba (`0..first_nucleus`, p. ej. `skˈo.lam`), y todas las consonantes posteriores al último núcleo se adjuntan a la coda de la última sílaba (`last_nucleus + 1..word.len()`). Así, toda palabra con al menos un núcleo queda particionada sin huecos ni solapamientos.
+    3. **Grupos consonánticos intervocálicos** ($c_1 \dots c_k$ entre núcleo $i$ y núcleo $i+1$): se elige el sufijo más largo $c_j \dots c_k$ ($1 \le k - j + 1$) aceptado como ataque legal por `config`; el prefijo restante $c_1 \dots c_{j-1}$ pasa a la coda de la sílaba $i$.
+       - Si `config.allowed_onsets` es `Some(templates)`: un sufijo es legal si coincide posición a posición con alguna plantilla de `templates` (si ninguno coincide, el ataque de la sílaba $i+1$ queda vacío y todas las consonantes pasan a la coda de la sílaba $i$).
+       - Si `config.allowed_onsets` es `None` (política por defecto): es legal cualquier ataque de 1 segmento no silábico, o un ataque de 2 segmentos `(c1, c2)` donde `c1` es `Manner::Stop` o `Manner::Fricative` oral no sibilante (`Place::Bilabial | Labiodental | Dental | Velar | Uvular`) y `c2` es líquida (`Manner::Lateral | Rhotic`).
+    4. **Peso silábico**: una sílaba es `SyllableWeight::Heavy` si su núcleo tiene `bundle.long == true` o si `config.coda_is_heavy && !coda.is_empty()`; en caso contrario es `SyllableWeight::Light`.
+    5. **Fronteras silábicas (`.`)**: para una palabra con $m \ge 1$ sílabas $[a_0, b_0), \dots, [a_{m-1}, b_{m-1})$, las posiciones de brecha con `is_boundary(idx) == true` son exactamente $\{0, b_0, b_1, \dots, b_{m-1}\}$ (incluyendo ambos bordes de palabra `0` y `word.len()`). Para $m = 0$, ningún índice es frontera silábica.
 
 ## Semántica del motor de reglas (`src/engine/`)
 - **Estructura de `Rule`**:
   - `id: String` y `name: String`
-  - `target: Vec<Pattern>` donde `Pattern` soporta literal por símbolo, `FeaturePattern`, clase natural o `Constrained(ConstrainedPattern)` (`ConstrainedPattern { pub base: PatternBase, pub stress: StressMatch, pub vars: Vec<FeatureVar> }`, con `PatternBase`: `Literal(String)`, `Features(FeaturePattern)`, `Class(NaturalClass)`).
+  - `target: Vec<Pattern>` donde `Pattern` soporta literal por símbolo, `FeaturePattern`, clase natural o `Constrained(ConstrainedPattern)` (`ConstrainedPattern { pub base: PatternBase, pub stress: StressMatch, pub syllable: SyllableMatch, pub vars: Vec<FeatureVar> }`, con `PatternBase`: `Literal(String)`, `Features(FeaturePattern)`, `Class(NaturalClass)`). Las restricciones silábicas (`SyllableMatch`) consultan apertura y peso de la sílaba a la que pertenece el segmento evaluado; si la palabra no tiene sílabas (o el patrón se evalúa fuera de una palabra con `Pattern::matches`), cualquier restricción silábica no trivial (`!syllable.is_any()`) devuelve `false`. Las variables $\alpha$ operan únicamente sobre `FeatureField` (rasgos intrínsecos y `Stress`), no sobre apertura o peso silábico.
   - `replacement: Vec<ReplacementItem>` (`Literal(String)`, `LiteralWithStress { symbol: String, stress: LiteralStress }`, o `Mutate { source_index: usize, mutation: SegmentMutation }` donde `SegmentMutation { pub features: FeatureMutation, pub stress: StressUpdate, pub vars: Vec<FeatureVar> }` e implementa `From<FeatureMutation>`).
   - `environments: Vec<Environment>` donde `Environment { pub left: Vec<ContextElement>, pub right: Vec<ContextElement> }` (`vec![]` = regla incondicional; 1 o más entornos = disyunción evaluada de izquierda a derecha, ganando el primer entorno que coincida). `Rule::new(...)` construye una regla de entorno único `(left_context, right_context)` (o incondicional si ambos lados son vacíos), y `Rule::with_environments(...)` acepta múltiples ramas.
   - `mode: ApplicationMode` (`Simultaneous`, `LeftToRight`, `RightToLeft`)
@@ -100,12 +122,13 @@ mediante leyes fonéticas ordenadas hacia uno o más dialectos hijos.
   - Ejemplos: `o > u` sobre `pˈo` da `pˈu`; `ɛ[+stressed] > j e[+stressed]` sobre `pˈɛ` da `pjˈe`; `r t > t r` mantiene el acento por posición, mientras que `r t > $2 $1` lo mueve con cada segmento; `e > i e` acentúa `i` (posición 0), mientras que `e > i $1` acentúa solo `e`.
 - **`ContextElement`**:
   - `WordBoundary` (`#`)
+  - `SyllableBoundary` (`.`, Hito 8): aserción de ancho cero que coincide en cualquier brecha `idx` donde `syllables.is_boundary(idx)` es `true` (incluyendo los bordes de palabra `0` y `word.len()` siempre que la palabra tenga al menos una sílaba, de modo que `_ .` expresa «al final de su sílaba / en sílaba abierta»). A diferencia de `#`, puede aparecer en cualquier posición y múltiples veces en un mismo contexto (p. ej. `_ C* . C* V C* . C* V C* #`). Se evalúa deterministamente dentro del autómata DP (tanto en el camino rápido `Vec<bool>` como con variables $\alpha$) y actúa como anclaje válido para inserciones ($0 \to M$).
   - `Segment(Pattern)`
   - `Optional(Pattern)` (`(<patrón>)`, Hito 5): elemento opcional (0 o 1 segmento). Se evalúa deterministamente dentro del autómata DP junto con `ZeroOrMore`. Al poder consumir 0 segmentos, `Optional` tampoco ancla inserciones ni cuenta como posición de ligadura garantizada para variables $\alpha$.
-  - `ZeroOrMore(Pattern)`: clausura de Kleene no local (`Patrón*`, p. ej. ley de Grassmann o armonía vocálica). En `matches_left_context` y `matches_right_context` se evalúa de forma determinista mediante alcanzabilidad DP / autómata finito sobre índices: cuando no hay variables $\alpha$ pendientes de ligar usa `Vec<bool>` en tiempo $O(|palabra| \cdot |contexto|)$ (sin recursión ni *backtracking* exponencial ante secuencias como `V* V*`), manteniendo compatibilidad exacta con `WordBoundary` (`#`), `Segment(Pattern)` y `Optional(Pattern)`; cuando intervienen variables $\alpha$, el número de variables por regla queda acotado por `MAX_RULE_VARIABLES` y el presupuesto acumulado de estados DP por evaluación de entornos por `MAX_CONTEXT_STATES`.
+  - `ZeroOrMore(Pattern)`: clausura de Kleene no local (`Patrón*`, p. ej. ley de Grassmann o armonía vocálica). En `matches_left_context` y `matches_right_context` se evalúa de forma determinista mediante alcanzabilidad DP / autómata finito sobre índices: cuando no hay variables $\alpha$ pendientes de ligar usa `Vec<bool>` en tiempo $O(|palabra| \cdot |contexto|)$ (sin recursión ni *backtracking* exponencial ante secuencias como `V* V*`), manteniendo compatibilidad exacta con `WordBoundary` (`#`), `SyllableBoundary` (`.`), `Segment(Pattern)` y `Optional(Pattern)`; cuando intervienen variables $\alpha$, el número de variables por regla queda acotado por `MAX_RULE_VARIABLES` y el presupuesto acumulado de estados DP por evaluación de entornos por `MAX_CONTEXT_STATES`.
 - **Validaciones obligatorias de regla (`RuleError`)**:
   - Rechazar un `id` vacío o formado solo por espacios con `RuleError::EmptyId`.
-  - Rechazar inserciones sin anclaje con `RuleError::UnconstrainedInsertion`: cuando `target.is_empty()`, `environments` debe ser no vacío y **cada** rama debe contener al menos un `WordBoundary` o un `Segment(Pattern)`. Un contexto formado solo por elementos `ZeroOrMore` y/u `Optional` coincide en cualquier brecha, así que no restringe la inserción.
+  - Rechazar inserciones sin anclaje con `RuleError::UnconstrainedInsertion`: cuando `target.is_empty()`, `environments` debe ser no vacío y **cada** rama debe contener al menos un `WordBoundary`, `SyllableBoundary` o `Segment(Pattern)`. Un contexto formado solo por elementos `ZeroOrMore` y/u `Optional` coincide en cualquier brecha, así que no restringe la inserción.
   - Rechazar `Mutate { source_index, .. }` fuera de rango (`source_index >= target.len()`) con `RuleError::InvalidSourceIndex`.
   - Rechazar un `WordBoundary` fuera del borde exterior de cada rama del contexto con `RuleError::MisplacedWordBoundary { rule_id }`: en `left` solo puede ser el primer elemento y en `right` solo el último (como máximo uno por lado en cada rama). En otra posición nunca podría coincidir.
   - Validar variables $\alpha$ y restricciones en patrones/mutaciones (Hito 5, ampliado en Hito 7):
@@ -123,6 +146,11 @@ mediante leyes fonéticas ordenadas hacia uno o más dialectos hijos.
   - **`RightToLeft`**: espejo exacto de `LeftToRight` con pasada única de derecha a izquierda:
     - Para $N = target.len() \ge 1$: mantiene límite derecho exclusivo `end = current.len()` mientras `end >= N`, evalúa `current[end - N..end]` sobre `current`; si coincide, reemplaza ese tramo por los $M$ segmentos producidos y actualiza `end -= N` (lo recién emitido queda a la derecha y es visible en el `right` de posiciones anteriores). Si no coincide, `end -= 1`.
     - Para epéntesis ($N = 0$): recorre `pos` desde `current.len()` hasta `0`; cada inserción de $M$ segmentos en `pos` queda visible en el `right` de las posiciones anteriores.
+  - **Re-silabificación dinámica y configuración silábica (Hito 8)**:
+    - `apply_rule` y `derive` conservan su firma y utilizan `SyllableConfig::default()`.
+    - `apply_rule_with_syllables(word, rule, inventory, syllable_config)` y `derive_with_syllables(initial, rules, inventory, syllable_config)` aplican una configuración silábica explícita.
+    - `Rule::uses_syllables(&self) -> bool` detecta si la regla contiene algún `ContextElement::SyllableBoundary` o algún `ConstrainedPattern` con `!syllable.is_any()`. Si devuelve `false`, el aplicador omite por completo `syllabify` (costo cero para reglas no silábicas). Si devuelve `true`, calcula `syllabify` una vez sobre el *snapshot* en `Simultaneous`, y lo recalcula tras cada mutación de `current` en `LeftToRight` y `RightToLeft`.
+    - La asignación y el desplazamiento de acento prosódico (como la ley de la penúltima del latín clásico) se expresan mediante reglas `Rule` estándar combinando `.`, `SyllableMatch` (`+heavy`/`-heavy`) y mutaciones `[+stressed]`/`[-stressed]`, sin introducir un tipo de regla separado.
 - **Errores del motor (`EngineError`)**:
   - Variantes:
     - `UnmappedFeatureBundle { rule_id: String, bundle: FeatureBundle }`: una mutación produjo un bundle ausente del inventario.
@@ -140,7 +168,7 @@ mediante leyes fonéticas ordenadas hacia uno o más dialectos hijos.
 ## Árbol de dialectos y etapas cronológicas (`src/engine/dialect.rs`)
 - **Nodos y árbol (`DialectNode`, `DialectTree`)**:
   - `DialectNode`: `id: String`, `name: String`, `parent: Option<String>`, `rules: Vec<Rule>`.
-  - `DialectTree`: almacena los nodos en `BTreeMap<String, DialectNode>` (determinismo estricto). Todas las etapas se evalúan contra un mismo `Inventory`, que se pasa en cada llamada a `derive_stage` / `derive_tree` (el árbol no lo almacena).
+  - `DialectTree`: almacena los nodos en `BTreeMap<String, DialectNode>` (determinismo estricto) y una `SyllableConfig` compartida por todas sus etapas (Hito 8; `DialectTree::new` usa `SyllableConfig::default()`, y `DialectTree::with_syllable_config(nodes, syllable_config)` permite fijarla explícitamente, consultable mediante `DialectTree::syllable_config(&self)`). Todas las etapas se evalúan contra un mismo `Inventory`, que se pasa en cada llamada a `derive_stage` / `derive_tree` / `derive_from_stage` / `derive_stages` (el árbol no lo almacena). Al llevar `syllable_config` en el árbol, `verify_proto`, `verify_proto_batch`, `reconstruct_guided` y `reconstruct_batch_guided` heredan automáticamente la configuración silábica sin cambiar sus firmas.
   - Los `id` de regla deben ser únicos **dentro de cada etapa** (desambiguados por `stage_id` en `StageTrace`); `DialectTree::new` lo valida.
 - **Validaciones (`DialectError`, implementa `Display` y `std::error::Error`)**:
   - `EmptyTree`: árbol sin etapas.
@@ -166,9 +194,9 @@ mediante leyes fonéticas ordenadas hacia uno o más dialectos hijos.
 src/
 ├── lib.rs           # API pública del crate (consumida por tests/ y main.rs)
 ├── main.rs          # Punto de entrada mínimo; declara `mod cli;` y despacha a `src/cli/`
-├── phonology/       # Features, Pattern/Mutation, Segment, Inventory, Word
-├── engine/          # Rule, Context (local y ZeroOrMore), Applier (3 modos), DialectTree, DerivationTrace, Errors
-├── dsl/             # Lexer, parser recursive descent (`Program`, incl. `stage`), diagnósticos y maximal munch
+├── phonology/       # Features, Pattern/Mutation, Segment, Inventory, Word, Syllable (Hito 8)
+├── engine/          # Rule, Context (local, SyllableBoundary, Optional, ZeroOrMore), Applier (3 modos), DialectTree, DerivationTrace, Errors
+├── dsl/             # Lexer, parser recursive descent (`Program`, incl. `stage` y `syllable`), diagnósticos y maximal munch
 ├── comparative/     # Distancia fonológica, alineamiento, correspondencias, verificación y reconstrucción automática de protoformas (Hitos 6–7)
 └── cli/             # Comandos `run`, `trace`, `compare`, `align`, `correspondences`, `verify`, `reconstruct`, `CliError` y exportación a texto / Markdown / JSON
 tests/
@@ -178,7 +206,8 @@ tests/
 ├── dialect_tree.rs  # Suite de integración de árboles de dialectos, bloques stage y modos direccionales
 ├── cli.rs           # Suite de integración end-to-end del binario CLI
 ├── examples.rs      # Suite de integración de gramáticas históricas reales (Hito 5)
-└── comparative.rs   # Suite de integración de reconstrucción comparativa y automática (Hitos 6–7)
+├── comparative.rs   # Suite de integración de reconstrucción comparativa y automática (Hitos 6–7)
+└── syllables.rs     # Suite de integración de estructura silábica, fronteras '.' y asignación de acento (Hito 8)
 examples/            # Gramáticas históricas reales en DSL (Hito 5)
 ├── latin_to_romance.phon
 └── pie_to_greek.phon
@@ -192,7 +221,7 @@ examples/            # Gramáticas históricas reales en DSL (Hito 5)
 - **Hito 5 (Completado)**: Expresividad fonológica — restricciones y mutaciones de acento (`StressMatch`, `StressUpdate`, `LiteralStress`), variables de asimilación/disimilación $\alpha$, entornos múltiples (`|`) y elementos opcionales (`(X)`), más gramáticas históricas reales en `examples/` verificadas por integración.
 - **Hito 6 (Completado)**: Reconstrucción comparativa — módulo `src/comparative/` (`std`-only, aritmética entera exacta) con distancia fonológica sobre `FeatureBundle`, alineamiento determinista por pares y múltiple, extracción de tablas de correspondencias sonoras regulares y verificación de protoformas contra un `DialectTree`, más los subcomandos CLI `align`, `correspondences` y `verify`.
 - **Hito 7 (Completado)**: Reconstrucción automática de protoformas — derivación parcial por ancestros (`DialectTree::derive_stages`), topes `MAX_RULE_VARIABLES` y `MAX_CONTEXT_STATES` en reglas con variables $\alpha$, inferencia determinista de proto-segmentos por columna (centroide plano o parsimonia exacta de Sankoff sobre `DialectTree`), generación *beam* determinista, evaluación y refinamiento local guiado tolerante a `EngineError` por candidato (`src/comparative/reconstruct.rs`), subcomando CLI `reconstruct` (tabla TSV y formas posicionales) y mejoras de calidad CLI (#7–#12).
-- **Hito 8 (Planificado)**: Estructura silábica y fonología prosódica — silabificación determinista por sonoridad (*Maximal Onset*), fronteras silábicas `.` en contextos, consultas de peso silábico y reglas de asignación/desplazamiento de acento.
+- **Hito 8 (En progreso)**: Estructura silábica y fonología prosódica — silabificación determinista bajo demanda por sonoridad y *Maximal Onset* (`src/phonology/syllable.rs`), fronteras silábicas `.` (`ContextElement::SyllableBoundary`) en contextos, predicados de apertura y peso silábico (`SyllableMatch`: `+open`/`-open`, `+closed`/`-closed`, `+heavy`/`-heavy`, `+light`/`-light`, `syllable=open|closed|heavy|light`), bloque opcional `syllable { ... }` en DSL, reescritura con `.` de las reglas de sílaba abierta en `examples/latin_to_romance.phon` y asignación/desplazamiento de acento (ley de la penúltima del latín clásico) con reglas estándar.
 
 ## Lenguaje DSL y tokenizador maximal munch (`src/dsl/`)
 
@@ -200,10 +229,11 @@ examples/            # Gramáticas históricas reales en DSL (Hito 5)
 El parser *recursive descent* manual expone `parse_program(source: &str) -> Result<Program, DslError>` y devuelve:
 - `inventory: Inventory`: construido a partir de las declaraciones `segment` (puede quedar vacío si el archivo solo declara clases y reglas/etapas).
 - `classes: BTreeMap<String, NaturalClass>`: clases naturales declaradas, ordenadas de forma determinista.
+- `syllable_config: SyllableConfig` (Hito 8): configuración silábica parseada del bloque opcional `syllable { ... }` (o `SyllableConfig::default()` si se omite; también se adjunta a `dialect_tree` si existen bloques `stage`).
 - `rules: Vec<Rule>`: lista ordenada de reglas de nivel superior (vacía si el archivo define etapas `stage`).
 - `dialect_tree: Option<DialectTree>`: `Some(tree)` si el archivo declara bloques `stage`, o `None` si usa reglas planas de nivel superior.
 
-Adicionalmente, `Program::validate_against(&self, inventory: &Inventory) -> Result<(), DslError>` verifica que todos los símbolos literales usados en `class`, `Pattern::Literal`, `PatternBase::Literal`, `ReplacementItem::Literal` y `ReplacementItem::LiteralWithStress` (tanto en reglas de nivel superior como dentro de etapas `stage`) existan en un `Inventory` dado.
+Adicionalmente, `Program::validate_against(&self, inventory: &Inventory) -> Result<(), DslError>` verifica que todos los símbolos literales usados en `class`, `syllable { onset: ... }`, `Pattern::Literal`, `PatternBase::Literal`, `ReplacementItem::Literal` y `ReplacementItem::LiteralWithStress` (tanto en reglas de nivel superior como dentro de etapas `stage`) existan en un `Inventory` dado.
 - **Validación automática**: si el programa declara al menos un `segment`, `parse_program` ejecuta `validate_against(&inventory)` sobre ese inventario antes de devolverlo. Si no declara ninguno (inventario externo), quien llama debe ejecutar `validate_against` con el inventario que vaya a usar.
 - **Clases usadas antes de declararse**: si un símbolo desconocido de un patrón (`target` o contexto) coincide con el nombre de una `class` declarada más adelante, el error es `DslErrorKind::ClassUsedBeforeDeclaration(String)` en lugar de `UnknownSymbol`.
 - `validate_against` revisa los símbolos registrados durante el parseo: las reglas que se agreguen o modifiquen después en `Program` no se revalidan.
@@ -211,8 +241,8 @@ Adicionalmente, `Program::validate_against(&self, inventory: &Inventory) -> Resu
 ### Léxico y comentarios
 - Entrada en UTF-8 NFC. Un BOM UTF-8 (U+FEFF) al inicio de la fuente se ignora: los offsets en bytes de `Span` siguen contando desde el inicio real del texto, y la columna del primer carácter es 1.
 - Comentarios de línea con `//` hasta el final de la línea (no usar `#`, que representa `ContextElement::WordBoundary`).
-- Palabras reservadas de inicio de declaración: `segment`, `class`, `rule`, `stage` (`from` es palabra clave contextual en la cabecera de `stage`).
-- Símbolos fonológicos e identificadores sin comillas: secuencias Unicode sin espacios que no contengan operadores ni delimitadores del DSL (`{ } [ ] ( ) , : = > / _ # * + - $ | " ;`). Se permiten `-` y `_` internos en identificadores/rasgos compuestos (`mid-high`, `mid-low`, `left-to-right`, `right-to-left`, `final_m_loss`), mientras que un `-` inicial siempre se tokeniza como signo negativo y un `_` inicial o aislado siempre se tokeniza como marcador de foco del contexto (`_`). `|` se tokeniza como `TokenKind::Pipe` para separar entornos alternativos.
+- Palabras reservadas de inicio de declaración: `segment`, `class`, `rule`, `stage` (`from` es palabra clave contextual en la cabecera de `stage`, y `syllable` es palabra clave contextual en nivel superior cuando va seguida de `{`, sin reservarla como identificador general).
+- Símbolos fonológicos e identificadores sin comillas: secuencias Unicode sin espacios que no contengan operadores ni delimitadores del DSL (`{ } [ ] ( ) , : = > / _ # * + - $ | " ;`). Se permiten `-`, `_` y `.` internos en identificadores/rasgos compuestos (`mid-high`, `mid-low`, `left-to-right`, `right-to-left`, `final_m_loss`, `r.1`, `proto.x`), mientras que un `-` inicial siempre se tokeniza como signo negativo y un `_` inicial o aislado siempre se tokeniza como marcador de foco del contexto (`_`). `.` no es un operador léxico global: se interpreta como frontera silábica (`ContextElement::SyllableBoundary`) únicamente cuando aparece aislado dentro de un contexto de regla (separado por espacios, igual que `_` y `#`). `|` se tokeniza como `TokenKind::Pipe` para separar entornos alternativos.
 - Literales entre comillas dobles `"..."` para nombres legibles de reglas, con soporte de escapes `\"` y `\\`.
 
 ### Declaración de inventario (`segment`)
@@ -234,6 +264,18 @@ class <nombre> = { <símbolo>, <símbolo>, ... }
 - Admite coma final opcional y saltos de línea dentro de `{...}`.
 - Requiere al menos un miembro; rechaza nombres de clase duplicados y miembros repetidos dentro de la misma declaración.
 
+### Declaración opcional de estructura silábica (`syllable`, Hito 8)
+```text
+syllable {
+  onset: <patrón_1> ... | <patrón_2> ...
+  coda_weight: heavy | light
+}
+```
+- Declaración opcional de nivel superior compartida por todas las reglas y etapas del programa (a lo sumo un bloque por archivo; repetirlo devuelve `DslErrorKind::DuplicateSyllableConfig`, y un bloque vacío devuelve `DslErrorKind::EmptySyllableConfig`).
+- Directivas soportadas (en cualquier orden, a lo sumo una vez cada una, separadas por saltos de línea; repetir una directiva devuelve `DslErrorKind::DuplicateSyllableDirective` y una directiva desconocida devuelve `DslErrorKind::UnknownSyllableDirective`):
+  - `onset: <rama_1> | <rama_2> | ...` (admite saltos de línea tras `|`): cada rama es una secuencia no vacía de uno o más elementos base (símbolo literal, `class` ya declarada o bloque de rasgos intrínsecos `[...]`; se rechazan acento, variables $\alpha$ y predicados silábicos dentro de `onset`). Los símbolos literales se registran para `Program::validate_against` (incluyendo `ClassUsedBeforeDeclaration`).
+  - `coda_weight: heavy | light` (opcional; por defecto `heavy`, mapea a `SyllableConfig::coda_is_heavy`).
+
 ### Especificación de rasgos `[...]`
 La misma sintaxis de lista de rasgos separada por comas se aplica en `segment`, `FeaturePattern` y `FeatureMutation`:
 - **Booleanos**: `+voiced` / `-voiced`, `+aspirated` / `-aspirated`, `+palatalized` / `-palatalized`, `+labialized` / `-labialized`, `+rounded` / `-rounded`, `+syllabic` / `-syllabic`, `+long` / `-long`.
@@ -252,7 +294,13 @@ La misma sintaxis de lista de rasgos separada por comas se aplica en `segment`, 
   - **Notación griega prefija**: una letra griega minúscula (`α`..`ω`) inmediatamente pegada al nombre del campo (`αplace`, `αbackness`, `αvoiced`, `+αvoiced`, `-αvoiced`, `αstress`).
   - **Notación explícita `campo=var`**: acepta letras griegas minúsculas (`place=α`, `voiced=-α`) y nombres ASCII prefijados con `@` (`place=@p`, `voiced=-@v`, donde `@` va seguido de uno o más caracteres ASCII alfanuméricos o `_`).
   - La polaridad negativa (`-α...` / `=-α` / `=-@v`) es válida únicamente sobre campos booleanos (`voiced`, `aspirated`, `palatalized`, `labialized`, `rounded`, `syllabic`, `long`); en cualquier otro campo devuelve un diagnóstico `InvalidFeatureValue`.
-- **Validaciones**: rechazar `-manner` / `manner=none`, la negación de variantes enumeradas (`-stop`, `-velar`, etc.) y campos repetidos dentro del mismo `[...]` (incluyendo concreto + variable o múltiples variables sobre el mismo campo).
+- **Predicados silábicos (Hito 8, solo en patrones de `target` y contextos)**:
+  - Abreviaturas con signo: `+open` / `-closed` (`open: Some(true)`), `-open` / `+closed` (`open: Some(false)`), `+heavy` / `-light` (`weight: Some(Heavy)`), `-heavy` / `+light` (`weight: Some(Light)`).
+  - Forma explícita `syllable=<valor>`: `syllable=open`, `syllable=closed`, `syllable=heavy`, `syllable=light`.
+  - Se pueden combinar ambas dimensiones en un mismo bloque (`[vowel, +open, +heavy]`), pero especificar la misma dimensión más de una vez (p. ej. `[+open, +closed]` o `[+heavy, syllable=light]`) devuelve `DslErrorKind::DuplicateFeature`.
+  - Se admiten tanto en bloques `[...]` como en sufijos de literales o clases (`V[+stressed, +open]`, `ɛ[+stressed, +open]`).
+  - Se rechazan en declaraciones `segment` (`DslErrorKind::SyllableInSegmentDecl`), en reemplazos (`DslErrorKind::SyllableInReplacement`, incluyendo `[...]`, `$k[...]` y literales `e[...]`) y en plantillas `onset:` de `syllable { ... }`.
+- **Validaciones**: rechazar `-manner` / `manner=none`, la negación de variantes enumeradas (`-stop`, `-velar`, etc.) y campos repetidos dentro del mismo `[...]` (incluyendo concreto + variable, múltiples variables sobre el mismo campo, o predicados silábicos duplicados en la misma dimensión).
 
 ### Declaración de reglas (`rule`)
 ```text
@@ -264,8 +312,8 @@ rule <id> ["<nombre>"] [(simultaneous | left-to-right | right-to-left)]:
 - **Vacío en `target` o `replacement`**: `∅` (U+2205) o alias ASCII `0` (epéntesis $0 \to M$ y borrado $N \to 0$).
 - **Patrones en `target` y contextos**:
   - Un identificador que coincide con una `class` declarada previamente se resuelve como `Pattern::Class`; en caso contrario, como `Pattern::Literal`.
-  - Un bloque `[...]` se resuelve como `Pattern::Features(FeaturePattern)` (o `Pattern::Constrained` si incluye acento o variables $\alpha$).
-  - Sufijo `[...]` adyacente (sin espacio) tras un identificador literal o clase (`V[+stressed]`, `ɛ[+stressed]`, `N[αplace]`): produce `Pattern::Constrained` manteniendo el literal o clase como `base` y aplicando únicamente restricciones de acento y/o variables $\alpha$. Incluir rasgos intrínsecos de `FeatureBundle` en este sufijo se rechaza con `DslErrorKind::FeaturesOnNonFeaturePattern`.
+  - Un bloque `[...]` se resuelve como `Pattern::Features(FeaturePattern)` (o `Pattern::Constrained` si incluye acento, predicados silábicos o variables $\alpha$).
+  - Sufijo `[...]` adyacente (sin espacio) tras un identificador literal o clase (`V[+stressed]`, `ɛ[+stressed, +open]`, `N[αplace]`): produce `Pattern::Constrained` manteniendo el literal o clase como `base` y aplicando únicamente restricciones de acento, predicados silábicos y/o variables $\alpha$. Incluir rasgos intrínsecos de `FeatureBundle` en este sufijo se rechaza con `DslErrorKind::FeaturesOnNonFeaturePattern`.
 - **Reemplazos ($N \to M$)**:
   - Un símbolo literal produce `ReplacementItem::Literal` (usar el nombre de una `class` en `replacement` es error).
   - Un símbolo literal con sufijo `[...]` adyacente (sin espacio, p. ej. `e[+stressed]`, `j[-stressed]`, `e[stress=secondary]`, `e[αstress]`) produce `ReplacementItem::LiteralWithStress`. Solo admite acento o variable de dominio `Stress`; incluir rasgos intrínsecos de `FeatureBundle` se rechaza con `DslErrorKind::FeaturesOnLiteralReplacement`.
@@ -276,7 +324,7 @@ rule <id> ["<nombre>"] [(simultaneous | left-to-right | right-to-left)]:
     - `$0` o `$k > target.len()` producen error de diagnóstico.
 - **Contexto (`/ <left_context> _ <right_context> [| ...]`)**:
   - Opcional; si aparece `/`, exige al menos una rama y exactamente un `_` en cada rama. Si una rama no tiene un `_` aislado pero algún identificador del contexto contiene `_` (p. ej. `V_V`, que se lexea como un solo identificador), el error es `DslErrorKind::FocusInsideIdentifier(String)` en lugar de `MissingContextFocus`, para sugerir separar el foco con espacios (`V _ V`).
-  - Soporta `#` (`ContextElement::WordBoundary`), `<patrón>` (`ContextElement::Segment`), `<patrón>*` (`ContextElement::ZeroOrMore`) y `(<patrón>)` (`ContextElement::Optional`, exactamente un patrón dentro de los paréntesis; rechaza `(#)` y `(<patrón>)*`). Un `#` fuera del borde exterior de cualquier rama se rechaza con `RuleError::MisplacedWordBoundary`.
+  - Soporta `#` (`ContextElement::WordBoundary`), `.` aislado (`ContextElement::SyllableBoundary`, Hito 8; rechaza `.*` y `(.)`), `<patrón>` (`ContextElement::Segment`), `<patrón>*` (`ContextElement::ZeroOrMore`) y `(<patrón>)` (`ContextElement::Optional`, exactamente un patrón dentro de los paréntesis; rechaza `(#)`, `(.)` y `(<patrón>)*`). Un `#` fuera del borde exterior de cualquier rama se rechaza con `RuleError::MisplacedWordBoundary`.
 - **Validaciones finales**: rechazar IDs de regla duplicados en el mismo ámbito (nivel superior o misma etapa `stage`); cada regla se construye mediante `Rule::with_environments` (propagando `RuleError` envuelto en `DslError` con el `Span` de la regla).
 
 ### Declaración de etapas y árbol de dialectos (`stage`)
@@ -300,7 +348,7 @@ stage <id> ["<nombre>"] [from <padre_id>] {
 - Firma pública: `tokenize_word(input: &str, inventory: &Inventory) -> Result<Word, TokenizeError>`.
 - Orden determinista de candidatos del inventario: `(Reverse(symbol.len()), symbol)` (longitud descendente en bytes y desempate lexicográfico).
 - Rechaza espacios en blanco dentro de la palabra (`UnexpectedWhitespace`).
-- En cada posición intenta primero el prefijo más largo registrado en `inventory`; si ninguno coincide, reconoce las marcas IPA de acento `'ˈ'` (U+02C8 → `Stress::Primary`) y `'ˌ'` (U+02CC → `Stress::Secondary`), salvo que la marca estuviera registrada explícitamente en `inventory`.
+- En cada posición intenta primero el prefijo más largo registrado en `inventory`; si ninguno coincide, reconoce las marcas IPA de acento `'ˈ'` (U+02C8 → `Stress::Primary`) y `'ˌ'` (U+02CC → `Stress::Secondary`), salvo que la marca estuviera registrada explícitamente en `inventory`. Las palabras de entrada (tanto en `tokenize_word` como en `Word::from_spaced`) no aceptan `.` como separador silábico manual (salvo que `.` esté registrado explícitamente como segmento en el inventario), ya que las sílabas se calculan automáticamente a partir de los segmentos.
 - Como en IPA la marca precede a la sílaba, el acento se asigna al **siguiente segmento silábico** (`bundle.syllabic == true`), salteando los no silábicos intermedios: `ˈvita` acentúa `i` y `tʰeˈkʰaːs` acentúa `aː`. Poner la marca justo antes de la vocal (`vˈita`) da el mismo resultado.
 - Errores estructurados en `TokenizeError` (con `offset` en bytes y `column` 1-based en escalares Unicode, implementando `Display` y `std::error::Error`): `UnknownSegment`, `UnexpectedWhitespace`, `DuplicateStressMarker` (otra marca antes de llegar a un segmento silábico) y `DanglingStressMarker` (la palabra termina sin un segmento silábico después de la marca).
 - La entrada vacía `""` produce `Ok(Word::new(vec![]))`.
@@ -382,6 +430,34 @@ rule nasal_place_assimilation:
 // Síncopa / debilitamiento con entornos múltiples y elemento opcional
 rule unstressed_syncope:
   V[-stressed] > ∅ / C (r) _ C V | V C _ C #
+```
+
+### Ejemplo de estructura silábica y asignación de acento en DSL (Hito 8)
+```text
+// Configuración silábica para latín/romance (ataques de 1 consonante u obstruyente + líquida)
+syllable {
+  onset: C | O L
+}
+
+// Diptongación en sílaba abierta usando frontera silábica `.`
+rule open_e_diph:
+  ɛ[+stressed] > j ɛ[+stressed] / _ .
+
+// Ley de la penúltima del latín clásico expresada con reglas estándar, `.` y peso silábico
+rule stress_reset:
+  [+syllabic, +stressed] > [-stressed]
+
+rule stress_monosyllable:
+  [+syllabic] > [+stressed] / # C* _ C* #
+
+rule stress_disyllable:
+  [+syllabic] > [+stressed] / # C* _ C* . C* [+syllabic] C* #
+
+rule stress_heavy_penult:
+  [+syllabic, +heavy] > [+stressed] / _ C* . C* [+syllabic] C* #
+
+rule stress_antepenult:
+  [+syllabic] > [+stressed] / _ C* . C* [+syllabic, -heavy] C* . C* [+syllabic] C* #
 ```
 
 ## Reconstrucción comparativa (`src/comparative/`, Hitos 6–7)
