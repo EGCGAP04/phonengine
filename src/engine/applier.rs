@@ -12,11 +12,12 @@ use super::error::{EngineError, RuleError};
 use super::rule::{ApplicationMode, ContextElement, Environment, Pattern, ReplacementItem, Rule};
 use super::trace::{DerivationStep, DerivationTrace};
 
-/// Maximum total number of [`VarBindings`] states allowed across a single context DP layer when
-/// matching alpha variables in `Optional` / `ZeroOrMore` contexts.
+/// Maximum cumulative number of [`VarBindings`] DP states evaluated across a single environment
+/// match (`match_environments`) when binding alpha variables in contexts.
 ///
-/// Prevents unbounded memory/CPU consumption on untrusted rules with multi-valued enum variables
-/// (such as `Place`) over long inputs; exceeding this budget returns
+/// Prevents unbounded memory and CPU consumption on untrusted rules with multi-valued enum
+/// variables (such as `Place`) across repeated `Optional` / `ZeroOrMore` layers or multiple
+/// left-context bindings; exceeding this budget returns
 /// [`EngineError::ContextStateLimitExceeded`].
 pub const MAX_CONTEXT_STATES: usize = 4_096;
 
@@ -262,13 +263,25 @@ fn match_environments(
     if environments.is_empty() {
         return Ok(Some(initial_bindings.clone()));
     }
+    let mut used_states = 0_usize;
     for env in environments {
-        let left_candidates =
-            match_left_context(rule_id, snapshot, start, &env.left, initial_bindings)?;
+        let left_candidates = match_left_context(
+            rule_id,
+            snapshot,
+            start,
+            &env.left,
+            initial_bindings,
+            &mut used_states,
+        )?;
         for left_bindings in left_candidates {
-            if let Some(final_bindings) =
-                match_right_context(rule_id, snapshot, end, &env.right, &left_bindings)?
-            {
+            if let Some(final_bindings) = match_right_context(
+                rule_id,
+                snapshot,
+                end,
+                &env.right,
+                &left_bindings,
+                &mut used_states,
+            )? {
                 return Ok(Some(final_bindings));
             }
         }
@@ -412,23 +425,37 @@ fn match_right_fast(
     boundary_reached || reachable.iter().any(|&flag| flag)
 }
 
-/// Inserts `(bindings, key)` into `slot` keeping the lexicographically smallest key, returning
-/// `true` if a new `VarBindings` entry was inserted.
+/// Charges `count` DP states against the cumulative [`MAX_CONTEXT_STATES`] budget for a single
+/// `match_environments` call.
+fn charge_dp_states(
+    rule_id: &str,
+    used_states: &mut usize,
+    count: usize,
+) -> Result<(), EngineError> {
+    *used_states = used_states.saturating_add(count);
+    if *used_states > MAX_CONTEXT_STATES {
+        return Err(EngineError::ContextStateLimitExceeded {
+            rule_id: rule_id.to_owned(),
+            limit: MAX_CONTEXT_STATES,
+        });
+    }
+    Ok(())
+}
+
+/// Inserts `(bindings, key)` into `slot` keeping the lexicographically smallest key.
 fn insert_dp_state(
     slot: &mut BTreeMap<VarBindings, Vec<usize>>,
     bindings: VarBindings,
     key: Vec<usize>,
-) -> bool {
+) {
     match slot.get_mut(&bindings) {
         Some(existing_key) => {
             if key < *existing_key {
                 *existing_key = key;
             }
-            false
         }
         None => {
             slot.insert(bindings, key);
-            true
         }
     }
 }
@@ -437,27 +464,20 @@ fn step_pattern_states(
     rule_id: &str,
     source: &BTreeMap<VarBindings, Vec<usize>>,
     dest: &mut BTreeMap<VarBindings, Vec<usize>>,
-    total_states: &mut usize,
+    used_states: &mut usize,
     pat: &Pattern,
     seg: &Segment,
     focus_dist: usize,
 ) -> Result<(), EngineError> {
     for (bindings, key) in source {
+        charge_dp_states(rule_id, used_states, 1)?;
         let mut trial = bindings.clone();
         if pat.matches_with_bindings(seg, &mut trial) {
             let mut next_key = key.clone();
             if trial.len() > bindings.len() {
                 next_key.push(focus_dist);
             }
-            if insert_dp_state(dest, trial, next_key) {
-                *total_states += 1;
-                if *total_states > MAX_CONTEXT_STATES {
-                    return Err(EngineError::ContextStateLimitExceeded {
-                        rule_id: rule_id.to_owned(),
-                        limit: MAX_CONTEXT_STATES,
-                    });
-                }
-            }
+            insert_dp_state(dest, trial, next_key);
         }
     }
     Ok(())
@@ -469,6 +489,7 @@ fn match_left_context(
     start: usize,
     left: &[ContextElement],
     initial_bindings: &VarBindings,
+    used_states: &mut usize,
 ) -> Result<Vec<VarBindings>, EngineError> {
     if left.is_empty() {
         return Ok(vec![initial_bindings.clone()]);
@@ -485,6 +506,7 @@ fn match_left_context(
 
     let n = snapshot.len();
     let mut reachable: Vec<BTreeMap<VarBindings, Vec<usize>>> = vec![BTreeMap::new(); n + 1];
+    charge_dp_states(rule_id, used_states, 1)?;
     reachable[start].insert(initial_bindings.clone(), Vec::new());
     let mut boundary_bindings = BTreeMap::new();
     let mut boundary_reached = false;
@@ -506,7 +528,7 @@ fn match_left_context(
             }
             ContextElement::Segment(pat) => {
                 let mut next: Vec<BTreeMap<VarBindings, Vec<usize>>> = vec![BTreeMap::new(); n + 1];
-                let mut total_states = 0_usize;
+                let mut any = false;
                 for idx in 1..=n {
                     if reachable[idx].is_empty() {
                         continue;
@@ -516,20 +538,23 @@ fn match_left_context(
                         rule_id,
                         &reachable[idx],
                         &mut next[idx - 1],
-                        &mut total_states,
+                        used_states,
                         pat,
                         &snapshot[idx - 1],
                         dist,
                     )?;
+                    if !next[idx - 1].is_empty() {
+                        any = true;
+                    }
                 }
-                if total_states == 0 {
+                if !any {
                     return Ok(Vec::new());
                 }
                 reachable = next;
             }
             ContextElement::Optional(pat) => {
                 let mut next = reachable.clone();
-                let mut total_states: usize = next.iter().map(BTreeMap::len).sum();
+                charge_dp_states(rule_id, used_states, reachable[0].len())?;
                 for idx in 1..=n {
                     if reachable[idx].is_empty() {
                         continue;
@@ -539,7 +564,7 @@ fn match_left_context(
                         rule_id,
                         &reachable[idx],
                         &mut next[idx - 1],
-                        &mut total_states,
+                        used_states,
                         pat,
                         &snapshot[idx - 1],
                         dist,
@@ -548,7 +573,7 @@ fn match_left_context(
                 reachable = next;
             }
             ContextElement::ZeroOrMore(pat) => {
-                let mut total_states: usize = reachable.iter().map(BTreeMap::len).sum();
+                charge_dp_states(rule_id, used_states, reachable[0].len())?;
                 for idx in (1..=n).rev() {
                     if reachable[idx].is_empty() {
                         continue;
@@ -559,7 +584,7 @@ fn match_left_context(
                         rule_id,
                         &current_slot,
                         &mut reachable[idx - 1],
-                        &mut total_states,
+                        used_states,
                         pat,
                         &snapshot[idx - 1],
                         dist,
@@ -595,6 +620,7 @@ fn match_right_context(
     end: usize,
     right: &[ContextElement],
     initial_bindings: &VarBindings,
+    used_states: &mut usize,
 ) -> Result<Option<VarBindings>, EngineError> {
     if right.is_empty() {
         return Ok(Some(initial_bindings.clone()));
@@ -606,6 +632,7 @@ fn match_right_context(
 
     let n = snapshot.len();
     let mut reachable: Vec<BTreeMap<VarBindings, Vec<usize>>> = vec![BTreeMap::new(); n + 1];
+    charge_dp_states(rule_id, used_states, 1)?;
     reachable[end].insert(initial_bindings.clone(), Vec::new());
     let mut boundary_bindings = BTreeMap::new();
     let mut boundary_reached = false;
@@ -627,7 +654,7 @@ fn match_right_context(
             }
             ContextElement::Segment(pat) => {
                 let mut next: Vec<BTreeMap<VarBindings, Vec<usize>>> = vec![BTreeMap::new(); n + 1];
-                let mut total_states = 0_usize;
+                let mut any = false;
                 for idx in 0..n {
                     if reachable[idx].is_empty() {
                         continue;
@@ -637,20 +664,23 @@ fn match_right_context(
                         rule_id,
                         &reachable[idx],
                         &mut next[idx + 1],
-                        &mut total_states,
+                        used_states,
                         pat,
                         &snapshot[idx],
                         dist,
                     )?;
+                    if !next[idx + 1].is_empty() {
+                        any = true;
+                    }
                 }
-                if total_states == 0 {
+                if !any {
                     return Ok(None);
                 }
                 reachable = next;
             }
             ContextElement::Optional(pat) => {
                 let mut next = reachable.clone();
-                let mut total_states: usize = next.iter().map(BTreeMap::len).sum();
+                charge_dp_states(rule_id, used_states, reachable[n].len())?;
                 for idx in 0..n {
                     if reachable[idx].is_empty() {
                         continue;
@@ -660,7 +690,7 @@ fn match_right_context(
                         rule_id,
                         &reachable[idx],
                         &mut next[idx + 1],
-                        &mut total_states,
+                        used_states,
                         pat,
                         &snapshot[idx],
                         dist,
@@ -669,7 +699,7 @@ fn match_right_context(
                 reachable = next;
             }
             ContextElement::ZeroOrMore(pat) => {
-                let mut total_states: usize = reachable.iter().map(BTreeMap::len).sum();
+                charge_dp_states(rule_id, used_states, reachable[n].len())?;
                 for idx in 0..n {
                     if reachable[idx].is_empty() {
                         continue;
@@ -680,7 +710,7 @@ fn match_right_context(
                         rule_id,
                         &current_slot,
                         &mut reachable[idx + 1],
-                        &mut total_states,
+                        used_states,
                         pat,
                         &snapshot[idx],
                         dist,
@@ -1986,7 +2016,7 @@ mod tests {
     #[test]
     fn context_state_limit_caps_multivalued_variable_blowup()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::engine::{ConstrainedPattern, PatternBase};
+        use crate::engine::{ConstrainedPattern, PatternBase, SegmentMutation};
         use crate::phonology::{FeatureField, FeatureVar};
 
         let mut inv = Inventory::new();
@@ -2050,6 +2080,126 @@ mod tests {
             err,
             Err(EngineError::ContextStateLimitExceeded {
                 rule_id: "R_STATE_BUDGET".to_owned(),
+                limit: MAX_CONTEXT_STATES,
+            })
+        );
+
+        // Mirror test in `match_left_context` (variables and `ZeroOrMore` on the left side).
+        let mut left = Vec::new();
+        for name in ["p1", "p2", "p3", "p4"] {
+            left.push(ContextElement::Segment(Pattern::Constrained(
+                ConstrainedPattern::new(PatternBase::Features(
+                    FeaturePattern::new().with_manner(Manner::Stop),
+                ))
+                .with_var(FeatureVar::same(FeatureField::Place, name)),
+            )));
+            left.push(ContextElement::ZeroOrMore(any_stop.clone()));
+        }
+        let left_rule = Rule::new(
+            "R_LEFT_STATE_BUDGET",
+            "Pathological 4-place left-context rule",
+            vec![Pattern::Literal("a".to_owned())],
+            vec![ReplacementItem::Literal("e".to_owned())],
+            left,
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        let mut left_tokens = Vec::new();
+        for _ in 0..3 {
+            for (sym, _) in places {
+                left_tokens.push(sym);
+            }
+        }
+        left_tokens.push("a");
+        let left_word = Word::from_spaced(&left_tokens.join(" "), &inv)?;
+        assert_eq!(
+            apply_rule(&left_word, &left_rule, &inv),
+            Err(EngineError::ContextStateLimitExceeded {
+                rule_id: "R_LEFT_STATE_BUDGET".to_owned(),
+                limit: MAX_CONTEXT_STATES,
+            })
+        );
+
+        // `Optional` elements (without `ZeroOrMore`) must also obey `MAX_CONTEXT_STATES`.
+        let mut opt_right = Vec::new();
+        for name in ["p1", "p2", "p3", "p4"] {
+            for _ in 0..5 {
+                opt_right.push(ContextElement::Optional(any_stop.clone()));
+            }
+            opt_right.push(ContextElement::Segment(Pattern::Constrained(
+                ConstrainedPattern::new(PatternBase::Features(
+                    FeaturePattern::new().with_manner(Manner::Stop),
+                ))
+                .with_var(FeatureVar::same(FeatureField::Place, name)),
+            )));
+        }
+        let opt_rule = Rule::new(
+            "R_OPT_STATE_BUDGET",
+            "Pathological 4-place optional-context rule",
+            vec![Pattern::Literal("a".to_owned())],
+            vec![ReplacementItem::Literal("e".to_owned())],
+            vec![],
+            opt_right,
+            ApplicationMode::Simultaneous,
+        )?;
+        assert_eq!(
+            apply_rule(&word, &opt_rule, &inv),
+            Err(EngineError::ContextStateLimitExceeded {
+                rule_id: "R_OPT_STATE_BUDGET".to_owned(),
+                limit: MAX_CONTEXT_STATES,
+            })
+        );
+
+        // Cumulative budget across left bindings and repeated right-context layers (2 vars left +
+        // 2 vars right + trailing `ZeroOrMore` layers over 40 stops, ending in non-matching `e #`).
+        let stop_var = |name: &str| {
+            ContextElement::Segment(Pattern::Constrained(
+                ConstrainedPattern::new(PatternBase::Features(
+                    FeaturePattern::new().with_manner(Manner::Stop),
+                ))
+                .with_var(FeatureVar::same(FeatureField::Place, name)),
+            ))
+        };
+        let cum_left = vec![
+            stop_var("v1"),
+            ContextElement::ZeroOrMore(any_stop.clone()),
+            stop_var("v2"),
+            ContextElement::ZeroOrMore(any_stop.clone()),
+        ];
+        let mut cum_right = vec![
+            ContextElement::ZeroOrMore(any_stop.clone()),
+            stop_var("v3"),
+            ContextElement::ZeroOrMore(any_stop.clone()),
+            stop_var("v4"),
+        ];
+        for _ in 0..10 {
+            cum_right.push(ContextElement::ZeroOrMore(any_stop.clone()));
+        }
+        cum_right.push(ContextElement::Segment(Pattern::Literal("e".to_owned())));
+        cum_right.push(ContextElement::WordBoundary);
+        let cum_rule = Rule::new(
+            "R_CUMULATIVE_BUDGET",
+            "Pathological split left+right 4-place rule",
+            vec![any_stop],
+            vec![ReplacementItem::Mutate {
+                source_index: 0,
+                mutation: SegmentMutation::new(),
+            }],
+            cum_left,
+            cum_right,
+            ApplicationMode::Simultaneous,
+        )?;
+        let mut stop_tokens = Vec::new();
+        for _ in 0..4 {
+            for (sym, _) in places {
+                stop_tokens.push(sym);
+            }
+        }
+        let stops_word = Word::from_spaced(&stop_tokens.join(" "), &inv)?;
+        assert_eq!(
+            apply_rule(&stops_word, &cum_rule, &inv),
+            Err(EngineError::ContextStateLimitExceeded {
+                rule_id: "R_CUMULATIVE_BUDGET".to_owned(),
                 limit: MAX_CONTEXT_STATES,
             })
         );

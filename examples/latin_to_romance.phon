@@ -127,10 +127,8 @@ stage french "French" from western_romance {
   rule u_fronting "French /u/ fronting":
     [vowel, high, back, +rounded] > [front]
 
-  rule preconsonantal_s_loss "Loss of /s/ before consonant":
-    s > ∅ / _ C
-
-  // Must precede pt_simplification so closed-syllable sˈɛpte stays sˈɛt rather than *sjˈɛt.
+  // Must precede pt_simplification and preconsonantal_s_loss so closed-syllable
+  // sˈɛpte and tˈɛsta stay sˈɛt / tˈɛtə rather than diphthongizing.
   rule open_e_diph "French open-syllable /ɛ/ diphthongization":
     ɛ[+stressed] > j ɛ[+stressed] / _ C V |
                                     _ O L V
@@ -139,7 +137,11 @@ stage french "French" from western_romance {
     p > ∅ / _ t
 
   rule tonic_free_a_raising "Tonic open-syllable /a/ raising":
-    a[+stressed] > e[+stressed] / _ C V
+    a[+stressed] > e[+stressed] / _ C V |
+                                  _ O L V
+
+  rule preconsonantal_s_loss "Loss of /s/ before consonant":
+    s > ∅ / _ C
 
   rule intervocalic_dental_loss "Loss of intervocalic and pre-rhotic /d/":
     d > ∅ / V _ V |
