@@ -2,7 +2,7 @@
 
 ## Reglas de oro
 - Leé `SPEC.md` completo antes de crear módulos o proponer cambios de arquitectura.
-- Los Hitos 1–7 están completados (`v0.4.0`); mantené la arquitectura del núcleo y la CLI alineada con `SPEC.md`.
+- Los Hitos 1–8 están completados (`v0.5.0`); mantené la arquitectura del núcleo y la CLI alineada con `SPEC.md`.
 - `phonology`, `engine`, `dsl` y `comparative` siguen estrictamente `std`-only; únicamente `clap` (con feature `derive`) se permite en `Cargo.toml` y solo se importa desde `src/cli/`. La serialización JSON se hace a mano en `src/cli/` (sin `serde` ni `serde_json`).
 - Determinismo estricto: usá `BTreeMap` / `BTreeSet` / `Vec`; nunca `HashMap` / `HashSet`.
 - Respetá los lints de `Cargo.toml`: prohibido `unsafe`, `.unwrap()`, `.expect()` y `panic!()` en `src/`. Propagá errores mediante `Result` y enums propios que implementen `Display` y `Error`.
@@ -19,7 +19,7 @@
 - `main` está protegida por ruleset: **sin push directo**, sin force-push y sin borrado. Todo entra por PR (sin aprobaciones requeridas) y el check obligatorio `Build and test` debe pasar.
 - **Commits firmados en todas las ramas** (ruleset `signed-commits`): configurados por SSH en `~/.gitconfig` (`commit.gpgsign true`). Nunca uses `--no-gpg-sign`; si un commit sale sin firmar, rehacelo firmado antes de pushear.
 - **Sin atribución**: los commits no llevan `Co-Authored-By` ni los PRs pies de tipo "Generated with...".
-- **CI** (`.github/workflows/ci.yml`): el job `Build and test` corre `cargo test`, `cargo clippy --all-targets -- -D warnings` y `cargo fmt --check` en cada PR y en `main`. Si cambia el `name:` del job, actualizá el ruleset. Las actions van fijadas por SHA completo con la versión en comentario (`@<sha> # v7.0.1`).
+- **CI** (`.github/workflows/ci.yml`): el job obligatorio `Build and test` corre `cargo test`, `cargo clippy --all-targets -- -D warnings` y `cargo fmt --check` en cada PR y en `main`, acompañado del job independiente `MSRV check (1.88)` (`cargo +1.88.0 check --locked`). Si cambia el `name:` de `Build and test`, actualizá el ruleset. Las actions van fijadas por SHA completo con la versión en comentario (`@<sha> # v7.0.1`).
 - **Dependabot** (`.github/dependabot.yml`): abre PRs agrupados para Cargo y GitHub Actions; los revisa y mergea Enzo (no tocarlos salvo que lo pida). Dependabot no actualiza `CHANGELOG.md`: sumá sus cambios en la entrada del próximo PR.
 - **Flujo**: Issue → rama desde `main` actualizada → commits firmados (`Refs #N`) → `git push -u origin <rama>` → `gh pr create` → squash merge (solo cuando Enzo lo pide). La rama remota se borra sola al mergear; después ejecutá `git switch main && git pull --ff-only` y borrá la rama local (`git branch -D <rama>`).
 - **Nombre de rama**: `<tipo>/<número-de-issue>-<descripción-corta>` en inglés (ej. `feat/6-dsl-parser`, `docs/5-m2-dsl-spec-and-agents`).
@@ -32,8 +32,11 @@
   - Formularios en `.github/ISSUE_TEMPLATE/` (`feature`, `bug`, `chore`, `docs`, `refactor`; issues en blanco deshabilitados). Al usar `gh issue create --body-file`, replicá las secciones del formulario. Al crear o cerrar una milestone, actualizá el desplegable de milestone en los cinco formularios.
   - Cada Issue y PR va asignado a `EGCGAP04` (`--assignee @me`), con etiquetas de tipo (`feature`, `bug`, `chore`, `documentation`, `refactor`, `blocked`) y área (`phonology`, `engine`, `dsl`, `comparative`, `cli`), milestone activa y en el proyecto [#8 `phonengine`](https://github.com/users/EGCGAP04/projects/8) (`In Progress` al arrancar, `Done` al cerrar/mergear).
   - Milestones abiertas:
-    - `M8: Syllable structure and prosodic phonology` (activa)
-    (`M0`–`M4` completadas con `v0.1.0`, `M5` completada con `v0.2.0`, `M6` completada con `v0.3.0`, `M7` completada con `v0.4.0`). Cuando se abra o cierre una milestone, actualizá esta lista y los formularios de `.github/ISSUE_TEMPLATE/`. Las cierra Enzo (o el agente cuando Enzo lo pida).
+    - `M9: Phonological analysis and CLI ergonomics` (activa)
+    - `M10: Morphological boundaries, lexical strata, and borrowing` (planificada)
+    - `M11: Phylogenetic tree inference and sound-law discovery` (planificada)
+    - `M12: Visual interactive interface` (planificada)
+    (`M0`–`M4` completadas con `v0.1.0`, `M5` completada con `v0.2.0`, `M6` completada con `v0.3.0`, `M7` completada con `v0.4.0`, `M8` completada con `v0.5.0`). Cuando se abra o cierre una milestone, actualizá esta lista y los formularios de `.github/ISSUE_TEMPLATE/`. Las cierra Enzo (o el agente cuando Enzo lo pida).
 - **Merge**: solo cuando Enzo lo pide para ese PR. Verificá antes que esté `MERGEABLE` y que pasen los checks, luego ejecutá `gh pr merge <N> --squash --match-head-commit <SHA completo>`.
 
 ## Convenciones de Rust e idioma

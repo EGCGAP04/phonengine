@@ -1230,6 +1230,46 @@ mod tests {
                 .as_deref(),
             Some("a p r e")
         );
+
+        // Root stage rules must also receive `self.syllable_config`, not `SyllableConfig::default()`.
+        let root_rule_nodes = vec![DialectNode::new(
+            "root",
+            "Root",
+            None,
+            vec![Rule::new(
+                "root_open_a_raise",
+                "Raise /a/ in open syllable at root",
+                vec![Pattern::Literal("a".to_owned())],
+                vec![ReplacementItem::Literal("e".to_owned())],
+                vec![],
+                vec![ContextElement::SyllableBoundary],
+                ApplicationMode::Simultaneous,
+            )?],
+        )];
+        let root_cv_tree = DialectTree::with_syllable_config(root_rule_nodes, cv_cfg)?;
+        assert_eq!(
+            root_cv_tree
+                .derive_tree(&word, &inv)?
+                .word_at("root")
+                .map(Word::to_spaced)
+                .as_deref(),
+            Some("a p r e")
+        );
+        assert_eq!(
+            root_cv_tree
+                .derive_stage(&word, "root", &inv)?
+                .final_word()
+                .to_spaced(),
+            "a p r e"
+        );
+        assert_eq!(
+            root_cv_tree
+                .derive_stages(&word, None, &["root"], &inv)?
+                .word_at("root")
+                .map(Word::to_spaced)
+                .as_deref(),
+            Some("a p r e")
+        );
         Ok(())
     }
 }

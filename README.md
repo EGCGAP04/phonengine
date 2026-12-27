@@ -156,7 +156,11 @@ cargo run -- reconstruct examples/latin_to_romance.phon --no-rules vˈiə vˈita
 - [x] **M5**: Phonological expressiveness (stress-aware rules, alpha feature variables, multi-context/optional environments, and historical grammar examples).
 - [x] **M6**: Comparative reconstruction (feature-based cognate alignment, sound correspondence tables, and proto-form verification).
 - [x] **M7**: Automated proto-form reconstruction (feature-based proto-segment inference, ranked `*proto` candidates verified against `DialectTree`, and CLI `reconstruct`).
-- [ ] **M8**: Syllable structure and prosodic phonology (sonority-based syllabification, syllable boundary contexts, syllable weight queries, and stress assignment rules).
+- [x] **M8**: Syllable structure and prosodic phonology (Maximal Onset syllabification, syllable boundary contexts, syllable weight queries, and stress assignment rules).
+- [ ] **M9**: Phonological analysis and CLI ergonomics (`syllabify` subcommand, feeding/bleeding rule-interaction analysis, enhanced DSL diagnostics, and prosodic examples).
+- [ ] **M10**: Morphological boundaries, lexical strata, and borrowing (morpheme boundaries `+`, lexical exceptions, and loanword strata in `DialectTree`).
+- [ ] **M11**: Phylogenetic tree inference and sound-law discovery (dialect tree inference from cognates, sound-law induction from correspondences, and enhanced reconstruction).
+- [ ] **M12**: Visual interactive interface (separate workspace crate/frontend keeping the core `std`-only: dialect tree explorer, derivation/syllable visualizer, comparative tables, and live DSL playground).
 
 ## License
 

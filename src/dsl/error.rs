@@ -103,8 +103,8 @@ pub enum DslErrorKind {
     UnknownSyllableDirective(String),
     /// Repeated a directive inside the same `syllable { ... }` block.
     DuplicateSyllableDirective(String),
-    /// Attached intrinsic bundle features (beyond stress and alpha variables) as a `[...]`
-    /// modifier on a literal or natural class pattern.
+    /// Attached intrinsic bundle features (beyond stress, syllable predicates, and alpha
+    /// variables) as a `[...]` modifier on a literal or natural class pattern.
     FeaturesOnNonFeaturePattern,
     /// Attached non-stress features to a literal replacement's `[...]` suffix.
     FeaturesOnLiteralReplacement,
@@ -214,7 +214,7 @@ impl fmt::Display for DslErrorKind {
                 write!(f, "duplicate directive {name:?} in 'syllable' block")
             }
             Self::FeaturesOnNonFeaturePattern => f.write_str(
-                "intrinsic phonological features cannot be attached to a literal or natural class pattern (only stress and alpha variables are allowed)",
+                "intrinsic phonological features cannot be attached to a literal or natural class pattern (only stress, syllable predicates, and alpha variables are allowed)",
             ),
             Self::FeaturesOnLiteralReplacement => f.write_str(
                 "literal replacement '[...]' suffix only accepts prosodic stress or a stress alpha variable",

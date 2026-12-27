@@ -105,6 +105,7 @@ mediante leyes fonéticas ordenadas hacia uno o más dialectos hijos.
     3. **Grupos consonánticos intervocálicos** ($c_1 \dots c_k$ entre núcleo $i$ y núcleo $i+1$): se elige el sufijo más largo $c_j \dots c_k$ ($1 \le k - j + 1$) aceptado como ataque legal por `config`; el prefijo restante $c_1 \dots c_{j-1}$ pasa a la coda de la sílaba $i$.
        - Si `config.allowed_onsets` es `Some(templates)`: un sufijo es legal si coincide posición a posición con alguna plantilla de `templates` (si ninguno coincide, el ataque de la sílaba $i+1$ queda vacío y todas las consonantes pasan a la coda de la sílaba $i$).
        - Si `config.allowed_onsets` es `None` (política por defecto): es legal cualquier ataque de 1 segmento no silábico, o un ataque de 2 segmentos `(c1, c2)` donde `c1` es `Manner::Stop` o `Manner::Fricative` oral no sibilante (`Place::Bilabial | Labiodental | Dental | Velar | Uvular`) y `c2` es líquida (`Manner::Lateral | Rhotic`).
+       - **Consonantes geminadas**: una consonante única con `+long` (p. ej. `tː`) intervocálica se adjunta íntegramente al ataque de la sílaba siguiente (`sa.gi.tːam`, dejando la sílaba anterior abierta y liviana). Cuando importe el cierre o peso heterosilábico de una geminada (p. ej. ley de la penúltima en `sagittam` → `sa.git.tam`), debe escribirse como dos segmentos consecutivos (`t t`).
     4. **Peso silábico**: una sílaba es `SyllableWeight::Heavy` si su núcleo tiene `bundle.long == true` o si `config.coda_is_heavy && !coda.is_empty()`; en caso contrario es `SyllableWeight::Light`.
     5. **Fronteras silábicas (`.`)**: para una palabra con $m \ge 1$ sílabas $[a_0, b_0), \dots, [a_{m-1}, b_{m-1})$, las posiciones de brecha con `is_boundary(idx) == true` son exactamente $\{0, b_0, b_1, \dots, b_{m-1}\}$ (incluyendo ambos bordes de palabra `0` y `word.len()`). Para $m = 0$, ningún índice es frontera silábica.
 
@@ -163,7 +164,7 @@ mediante leyes fonéticas ordenadas hacia uno o más dialectos hijos.
   - Todo error de aplicación identifica la regla (`rule_id`) y, dentro de un árbol, la etapa. `Error::source()` de `StageFailed` devuelve el error envuelto, y `Display` encadena el contexto (`stage "attic": rule "a_raising": ...`).
 - **Variables de asimilación y disimilación (notación $\alpha$, Hito 5)**:
   - Orden determinista de ligadura por candidato de `target`: primero se evalúa `target` de izquierda a derecha (posiciones fijas, ligadura única en `VarBindings`). Si `environments` está vacío, la coincidencia es válida con esas ligaduras; de lo contrario se evalúan las ramas en el orden declarado hasta encontrar la primera que coincida.
-  - Dentro de cada rama se propaga `VarBindings` primero por `left` (desde el foco `_` hacia la izquierda) y luego por `right` (desde el foco `_` hacia la derecha). Si múltiples caminos a través de `ZeroOrMore` / `Optional` satisfacen la misma rama con distintas asignaciones, gana deterministamente la asignación ligada más cercana al foco (`_`, menor distancia al foco). Para reglas sin variables (o cuando no quedan variables sin ligar al entrar en un contexto), el emparejador usa el camino rápido `Vec<bool>` en $O(|palabra| \cdot |contexto|)$; con variables pendientes de ligar, cada llamada de evaluación de entornos comparte un presupuesto acumulado de `MAX_CONTEXT_STATES` estados totales a lo largo de todas las capas y combinaciones de ligaduras izquierda/derecha (devolviendo `EngineError::ContextStateLimitExceeded` si se excede).
+  - Dentro de cada rama se propaga `VarBindings` primero por `left` (desde el foco `_` hacia la izquierda) y luego por `right` (desde el foco `_` hacia la derecha). Si múltiples caminos a través de `ZeroOrMore` / `Optional` satisfacen la misma rama con distintas asignaciones, gana deterministamente la asignación ligada más cercana al foco (`_`, menor distancia al foco). Para reglas sin variables (o cuando no quedan variables sin ligar al entrar en un contexto), el emparejador usa el camino rápido `Vec<bool>` en $O(|palabra| \cdot |contexto|)$; con variables pendientes de ligar, cada llamada de evaluación de entornos comparte un presupuesto acumulado de `MAX_CONTEXT_STATES` estados totales a lo largo de todas las capas y combinaciones de ligaduras izquierda/derecha —cobrando además `env.right.len()` estados por cada ligadura izquierda adicional evaluada sobre el contexto derecho, incluso cuando este usa el camino rápido— y devuelve `EngineError::ContextStateLimitExceeded` si se excede.
 
 ## Árbol de dialectos y etapas cronológicas (`src/engine/dialect.rs`)
 - **Nodos y árbol (`DialectNode`, `DialectTree`)**:
@@ -221,7 +222,11 @@ examples/            # Gramáticas históricas reales en DSL (Hito 5)
 - **Hito 5 (Completado)**: Expresividad fonológica — restricciones y mutaciones de acento (`StressMatch`, `StressUpdate`, `LiteralStress`), variables de asimilación/disimilación $\alpha$, entornos múltiples (`|`) y elementos opcionales (`(X)`), más gramáticas históricas reales en `examples/` verificadas por integración.
 - **Hito 6 (Completado)**: Reconstrucción comparativa — módulo `src/comparative/` (`std`-only, aritmética entera exacta) con distancia fonológica sobre `FeatureBundle`, alineamiento determinista por pares y múltiple, extracción de tablas de correspondencias sonoras regulares y verificación de protoformas contra un `DialectTree`, más los subcomandos CLI `align`, `correspondences` y `verify`.
 - **Hito 7 (Completado)**: Reconstrucción automática de protoformas — derivación parcial por ancestros (`DialectTree::derive_stages`), topes `MAX_RULE_VARIABLES` y `MAX_CONTEXT_STATES` en reglas con variables $\alpha$, inferencia determinista de proto-segmentos por columna (centroide plano o parsimonia exacta de Sankoff sobre `DialectTree`), generación *beam* determinista, evaluación y refinamiento local guiado tolerante a `EngineError` por candidato (`src/comparative/reconstruct.rs`), subcomando CLI `reconstruct` (tabla TSV y formas posicionales) y mejoras de calidad CLI (#7–#12).
-- **Hito 8 (En progreso)**: Estructura silábica y fonología prosódica — silabificación determinista bajo demanda por sonoridad y *Maximal Onset* (`src/phonology/syllable.rs`), fronteras silábicas `.` (`ContextElement::SyllableBoundary`) en contextos, predicados de apertura y peso silábico (`SyllableMatch`: `+open`/`-open`, `+closed`/`-closed`, `+heavy`/`-heavy`, `+light`/`-light`, `syllable=open|closed|heavy|light`), bloque opcional `syllable { ... }` en DSL, reescritura con `.` de las reglas de sílaba abierta en `examples/latin_to_romance.phon` y asignación/desplazamiento de acento (ley de la penúltima del latín clásico) con reglas estándar.
+- **Hito 8 (Completado)**: Estructura silábica y fonología prosódica — silabificación determinista bajo demanda por *Maximal Onset* (plantillas configurables o política por defecto obstruyente + líquida, más la escala auxiliar `sonority_rank` en `src/phonology/syllable.rs`), fronteras silábicas `.` (`ContextElement::SyllableBoundary`) en contextos, predicados de apertura y peso silábico (`SyllableMatch`: `+open`/`-open`, `+closed`/`-closed`, `+heavy`/`-heavy`, `+light`/`-light`, `syllable=open|closed|heavy|light`), bloque opcional `syllable { ... }` en DSL, reescritura con `.` de las reglas de sílaba abierta en `examples/latin_to_romance.phon` y asignación/desplazamiento de acento (ley de la penúltima del latín clásico) con reglas estándar.
+- **Hito 9 (Planificado)**: Análisis fonológico y ergonomía de CLI — subcomando `syllabify`, análisis de interacciones entre reglas (*feeding*/*bleeding* y cronología relativa), diagnósticos DSL mejorados y gramáticas de ejemplo con acento/sílabas.
+- **Hito 10 (Planificado)**: Fronteras morfológicas, estratos léxicos y préstamos — fronteras de morfema (`+`), excepciones léxicas controladas e ingreso de préstamos en etapas intermedias del `DialectTree`.
+- **Hito 11 (Planificado)**: Inferencia filogenética y descubrimiento de leyes fonéticas — inferencia de árboles dialectales desde conjuntos de cognados, inducción de leyes sonoras desde tablas de correspondencias y mejoras de reconstrucción.
+- **Hito 12 (Planificado)**: Interfaz visual interactiva — frontend/crate separado (manteniendo el núcleo `std`-only) para explorar `DialectTree`, trazas paso a paso con sílabas, tablas comparativas y *playground* del DSL.
 
 ## Lenguaje DSL y tokenizador maximal munch (`src/dsl/`)
 
@@ -255,14 +260,14 @@ segment <símbolo> = [ <lista_de_rasgos> ]
   - Si `manner == Vowel`: `voiced = true`, `syllabic = true`, resto de booleanos `false`, y `place = None`, `height = None`, `backness = None`.
   - Si `manner != Vowel`: todos los booleanos en `false`, y `place = None`, `height = None`, `backness = None`.
   - Cualquier rasgo especificado en `[...]` sobrescribe el valor por defecto.
-- Se registra mediante `Inventory::insert(...)`: colisiones de símbolo (`DuplicateSymbol`), de `FeatureBundle` (`DuplicateBundle`, violación de biyectividad) o símbolos inválidos devuelven `DslError` con el `Span` de la declaración.
+- Se registra mediante `Inventory::insert(...)`: colisiones de símbolo (`DuplicateSymbol`), de `FeatureBundle` (`DuplicateBundle`, violación de biyectividad) o símbolos inválidos devuelven `DslError` con el `Span` de la declaración. El identificador aislado `.` está reservado para fronteras silábicas en contextos y se rechaza como símbolo de `segment` con `DslErrorKind::UnexpectedToken`.
 
 ### Declaración de clases naturales (`class`)
 ```text
 class <nombre> = { <símbolo>, <símbolo>, ... }
 ```
 - Admite coma final opcional y saltos de línea dentro de `{...}`.
-- Requiere al menos un miembro; rechaza nombres de clase duplicados y miembros repetidos dentro de la misma declaración.
+- Requiere al menos un miembro; rechaza nombres de clase duplicados, el nombre reservado `.` (`DslErrorKind::UnexpectedToken`) y miembros repetidos dentro de la misma declaración.
 
 ### Declaración opcional de estructura silábica (`syllable`, Hito 8)
 ```text
@@ -338,7 +343,7 @@ stage <id> ["<nombre>"] [from <padre_id>] {
 - Si se omite `from <padre_id>`, la etapa es raíz (`parent: None`).
 - El cuerpo `{ ... }` admite cero o más declaraciones `rule` (los IDs de regla deben ser únicos dentro de cada etapa).
 - No se pueden mezclar declaraciones `rule` sueltas de nivel superior y bloques `stage` en el mismo archivo (`DslErrorKind::MixedTopLevelRulesAndStages`).
-- El árbol resultante se valida con `DialectTree::new`, envolviendo cualquier `DialectError` en `DslErrorKind::InvalidDialectTree(DialectError)`. El `Span` apunta a la cabecera de la etapa involucrada; para `DuplicateStageId`, a la declaración repetida (no a la primera).
+- El árbol resultante se valida con `DialectTree::with_syllable_config` (heredando `syllable_config`), envolviendo cualquier `DialectError` en `DslErrorKind::InvalidDialectTree(DialectError)`. El `Span` apunta a la cabecera de la etapa involucrada; para `DuplicateStageId`, a la declaración repetida (no a la primera).
 
 ### Diagnósticos (`Span` y `DslError`)
 - `Span { start: usize, end: usize, line: usize, column: usize }`: offsets en bytes `[start, end)` y posición inicial 1-based en escalares Unicode (`line`, `column`).
@@ -348,7 +353,7 @@ stage <id> ["<nombre>"] [from <padre_id>] {
 - Firma pública: `tokenize_word(input: &str, inventory: &Inventory) -> Result<Word, TokenizeError>`.
 - Orden determinista de candidatos del inventario: `(Reverse(symbol.len()), symbol)` (longitud descendente en bytes y desempate lexicográfico).
 - Rechaza espacios en blanco dentro de la palabra (`UnexpectedWhitespace`).
-- En cada posición intenta primero el prefijo más largo registrado en `inventory`; si ninguno coincide, reconoce las marcas IPA de acento `'ˈ'` (U+02C8 → `Stress::Primary`) y `'ˌ'` (U+02CC → `Stress::Secondary`), salvo que la marca estuviera registrada explícitamente en `inventory`. Las palabras de entrada (tanto en `tokenize_word` como en `Word::from_spaced`) no aceptan `.` como separador silábico manual (salvo que `.` esté registrado explícitamente como segmento en el inventario), ya que las sílabas se calculan automáticamente a partir de los segmentos.
+- En cada posición intenta primero el prefijo más largo registrado en `inventory`; si ninguno coincide, reconoce las marcas IPA de acento `'ˈ'` (U+02C8 → `Stress::Primary`) y `'ˌ'` (U+02CC → `Stress::Secondary`), salvo que la marca estuviera registrada explícitamente en `inventory`. Las palabras de entrada (tanto en `tokenize_word` como en `Word::from_spaced`) no aceptan `.` como separador silábico manual (salvo que `.` se haya registrado explícitamente vía API de `Inventory`), ya que las sílabas se calculan automáticamente a partir de los segmentos.
 - Como en IPA la marca precede a la sílaba, el acento se asigna al **siguiente segmento silábico** (`bundle.syllabic == true`), salteando los no silábicos intermedios: `ˈvita` acentúa `i` y `tʰeˈkʰaːs` acentúa `aː`. Poner la marca justo antes de la vocal (`vˈita`) da el mismo resultado.
 - Errores estructurados en `TokenizeError` (con `offset` en bytes y `column` 1-based en escalares Unicode, implementando `Display` y `std::error::Error`): `UnknownSegment`, `UnexpectedWhitespace`, `DuplicateStressMarker` (otra marca antes de llegar a un segmento silábico) y `DanglingStressMarker` (la palabra termina sin un segmento silábico después de la marca).
 - La entrada vacía `""` produce `Ok(Word::new(vec![]))`.
@@ -439,9 +444,10 @@ syllable {
   onset: C | O L
 }
 
-// Diptongación en sílaba abierta usando frontera silábica `.`
+// Diptongación en sílaba abierta pre-consonántica usando frontera silábica `.`
+// (`_ .` coincide con cualquier sílaba abierta, incluidos hiato y final de palabra; `_ . C` exige consonante siguiente)
 rule open_e_diph:
-  ɛ[+stressed] > j ɛ[+stressed] / _ .
+  ɛ[+stressed] > j ɛ[+stressed] / _ . C
 
 // Ley de la penúltima del latín clásico expresada con reglas estándar, `.` y peso silábico
 rule stress_reset:

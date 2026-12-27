@@ -139,7 +139,7 @@ pub enum Pattern {
     Features(FeaturePattern),
     /// Membership check in a [`NaturalClass`].
     Class(NaturalClass),
-    /// Base pattern constrained by prosodic stress and/or alpha variables.
+    /// Base pattern constrained by prosodic stress, syllable predicates, and/or alpha variables.
     Constrained(ConstrainedPattern),
 }
 
@@ -465,7 +465,8 @@ impl Rule {
     ///
     /// - [`RuleError::EmptyId`] if `id` is empty or whitespace-only.
     /// - [`RuleError::UnconstrainedInsertion`] if `target` is empty and `environments` is empty or
-    ///   any environment branch lacks a [`ContextElement::WordBoundary`] or [`ContextElement::Segment`].
+    ///   any environment branch lacks a [`ContextElement::WordBoundary`],
+    ///   [`ContextElement::SyllableBoundary`], or [`ContextElement::Segment`].
     /// - [`RuleError::MisplacedWordBoundary`] if any environment places `#` away from its outer edges.
     /// - [`RuleError::InvalidSourceIndex`] if any [`ReplacementItem::Mutate`] has `source_index >= target.len()`.
     /// - [`RuleError::ConflictingFeatureConstraint`] if a segment spec constrains/mutates the same field twice.
@@ -1367,6 +1368,41 @@ mod tests {
         let word = Word::new(vec![seg_a.clone()]);
         let syl = syllabify(&word, &SyllableConfig::default());
         assert!(open_vowel_pat.matches_in_syllable(&seg_a, syl.syllable_of(0)));
+
+        // `uses_syllables()` is also true when syllable predicates appear only in left/right
+        // contexts (`Segment`, `Optional`, or `ZeroOrMore`), not in `target`.
+        let ctx_left = Rule::new(
+            "R_CTX_L",
+            "Syllable predicate in left Segment",
+            vec![Pattern::Literal("t".to_owned())],
+            vec![ReplacementItem::Literal("d".to_owned())],
+            vec![ContextElement::Segment(open_vowel_pat.clone())],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        assert!(ctx_left.uses_syllables());
+
+        let ctx_opt = Rule::new(
+            "R_CTX_OPT",
+            "Syllable predicate in right Optional",
+            vec![Pattern::Literal("t".to_owned())],
+            vec![ReplacementItem::Literal("d".to_owned())],
+            vec![],
+            vec![ContextElement::Optional(open_vowel_pat.clone())],
+            ApplicationMode::Simultaneous,
+        )?;
+        assert!(ctx_opt.uses_syllables());
+
+        let ctx_star = Rule::new(
+            "R_CTX_STAR",
+            "Syllable predicate in right ZeroOrMore",
+            vec![Pattern::Literal("t".to_owned())],
+            vec![ReplacementItem::Literal("d".to_owned())],
+            vec![],
+            vec![ContextElement::ZeroOrMore(open_vowel_pat)],
+            ApplicationMode::Simultaneous,
+        )?;
+        assert!(ctx_star.uses_syllables());
         Ok(())
     }
 }

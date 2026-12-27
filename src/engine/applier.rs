@@ -363,7 +363,10 @@ fn match_environments(
     for env in environments {
         let left_candidates =
             match_left_context(ctx, start, &env.left, initial_bindings, &mut used_states)?;
-        for left_bindings in left_candidates {
+        for (nth, left_bindings) in left_candidates.into_iter().enumerate() {
+            if nth > 0 {
+                charge_dp_states(ctx.rule_id, &mut used_states, env.right.len())?;
+            }
             if let Some(final_bindings) =
                 match_right_context(ctx, end, &env.right, &left_bindings, &mut used_states)?
             {
@@ -2432,15 +2435,9 @@ mod tests {
             "ʔ a ʔ e"
         );
 
-        // 3. Dynamic re-syllabification in LeftToRight mode:
-        // Deleting coda `s` in `p a s t a` is tested by deleting any consonant in closed coda
-        // followed by a rule or single LeftToRight rule where an earlier rewrite changes a later
-        // syllable: delete coda `s` only in a closed syllable, and test RightToLeft vs Simultaneous
-        // on `a s s a` (`as.sa`):
-        // - `Simultaneous` (`s > ∅ / _ .`): only the first `s` is at syllable boundary (`as.sa`) -> `a s a`.
-        // - `LeftToRight` (`s > ∅ / _ .`): deletes first `s` -> `a.sa`; second `s` is onset -> `a s a`.
-        // - `LeftToRight` (`a > e` in open syllable vs `s > ∅`): test `s > ∅ / _ .` on `a s t a`:
-        //   after deleting coda `s`, `a s t a` -> `a t a`!
+        // 3. Coda deletion (`s > ∅ / _ .`) and dynamic re-syllabification in directional passes:
+        // In `p a s t a` (`pas.ta`), `s` sits before a syllable boundary so it deletes; in `s t a`
+        // (`sta`), word-initial `s` is an onset and stays intact.
         let coda_s_drop = Rule::new(
             "R_CODA_S",
             "s > ∅ / _ .",
@@ -2667,6 +2664,529 @@ mod tests {
                 "Latin stress mismatch for {input}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn syllable_contexts_directional_resyllabification_and_dp_cpu_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::engine::{ConstrainedPattern, PatternBase, SegmentMutation};
+        use crate::phonology::SyllableMatch;
+
+        let mut inv = m5_inventory()?;
+        inv.insert(
+            "ʔ",
+            FeatureBundle::consonant(Manner::Stop, Place::Glottal, false),
+        )?;
+
+        // 1. `SyllableMatch` on non-nucleus segments (onset & coda stops) and inside left/right
+        // `Segment`, `Optional`, `ZeroOrMore`, and alpha-variable DP contexts.
+        let open_stop = Pattern::Constrained(
+            ConstrainedPattern::new(PatternBase::Features(
+                FeaturePattern::new().with_manner(Manner::Stop),
+            ))
+            .with_syllable(SyllableMatch::new().with_open(true)),
+        );
+        let voice_open_stop = Rule::new(
+            "R_VOICE_OPEN_STOP",
+            "Voice stop in open syllable",
+            vec![open_stop],
+            vec![ReplacementItem::Mutate {
+                source_index: 0,
+                mutation: SegmentMutation::from_features(FeatureMutation::new().set_voiced(true)),
+            }],
+            vec![],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        // `pa.tam`: `p` is in open `pa` -> `b`; `t` is in closed `tam` -> stays `t`.
+        assert_eq!(
+            apply_rule(
+                &Word::from_spaced("p a t a m", &inv)?,
+                &voice_open_stop,
+                &inv
+            )?
+            .to_spaced(),
+            "b a t a m"
+        );
+
+        let open_vowel = Pattern::Constrained(
+            ConstrainedPattern::new(PatternBase::Features(
+                FeaturePattern::new().with_manner(Manner::Vowel),
+            ))
+            .with_syllable(SyllableMatch::new().with_open(true)),
+        );
+        let closed_vowel = Pattern::Constrained(
+            ConstrainedPattern::new(PatternBase::Features(
+                FeaturePattern::new().with_manner(Manner::Vowel),
+            ))
+            .with_syllable(SyllableMatch::new().with_open(false)),
+        );
+        // Left `Segment` syllable predicate: voice `t` only after open vowel (`a.ta` vs `as.ta`).
+        let left_seg_syl = Rule::new(
+            "R_L_SEG_SYL",
+            "t > d / V[+open] _",
+            vec![Pattern::Literal("t".to_owned())],
+            vec![ReplacementItem::Literal("d".to_owned())],
+            vec![ContextElement::Segment(open_vowel.clone())],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        assert_eq!(
+            apply_rule(&Word::from_spaced("a t a", &inv)?, &left_seg_syl, &inv)?.to_spaced(),
+            "a d a"
+        );
+        assert_eq!(
+            apply_rule(&Word::from_spaced("a s t a", &inv)?, &left_seg_syl, &inv)?.to_spaced(),
+            "a s t a"
+        );
+
+        // Right `Optional` and `ZeroOrMore` syllable predicates distinguish open vs closed vowel.
+        let opt_syl_ctx = Rule::new(
+            "R_OPT_SYL",
+            "t > d / _ (V[+closed]) #",
+            vec![Pattern::Literal("t".to_owned())],
+            vec![ReplacementItem::Literal("d".to_owned())],
+            vec![],
+            vec![
+                ContextElement::Optional(closed_vowel.clone()),
+                ContextElement::WordBoundary,
+            ],
+            ApplicationMode::Simultaneous,
+        )?;
+        // `a.ta`: final `a` is open, so optional `V[+closed]` cannot match `a` -> `t` unchanged.
+        assert_eq!(
+            apply_rule(&Word::from_spaced("a t a", &inv)?, &opt_syl_ctx, &inv)?.to_spaced(),
+            "a t a"
+        );
+        // `a.t`: zero matches of optional -> `t` voices to `d`.
+        assert_eq!(
+            apply_rule(&Word::from_spaced("a t", &inv)?, &opt_syl_ctx, &inv)?.to_spaced(),
+            "a d"
+        );
+
+        let star_syl_ctx = Rule::new(
+            "R_STAR_SYL",
+            "t > d / _ V[+open]* #",
+            vec![Pattern::Literal("t".to_owned())],
+            vec![ReplacementItem::Literal("d".to_owned())],
+            vec![],
+            vec![
+                ContextElement::ZeroOrMore(open_vowel),
+                ContextElement::WordBoundary,
+            ],
+            ApplicationMode::Simultaneous,
+        )?;
+        assert_eq!(
+            apply_rule(&Word::from_spaced("a t a", &inv)?, &star_syl_ctx, &inv)?.to_spaced(),
+            "a d a"
+        );
+        assert_eq!(
+            apply_rule(&Word::from_spaced("a t a m", &inv)?, &star_syl_ctx, &inv)?.to_spaced(),
+            "a t a m"
+        );
+
+        // 2. `.` in left fast path and in both left & right alpha-variable DP paths must reject
+        // non-boundaries.
+        let left_dot_fast = Rule::new(
+            "R_LEFT_DOT_FAST",
+            "p > b / . _",
+            vec![Pattern::Literal("p".to_owned())],
+            vec![ReplacementItem::Literal("b".to_owned())],
+            vec![ContextElement::SyllableBoundary],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        // `pa.pa`: both `p` sit at syllable onset `. _`; `s p a`: `p` is second onset consonant.
+        assert_eq!(
+            apply_rule(&Word::from_spaced("p a p a", &inv)?, &left_dot_fast, &inv)?.to_spaced(),
+            "b a b a"
+        );
+        assert_eq!(
+            apply_rule(&Word::from_spaced("s p a", &inv)?, &left_dot_fast, &inv)?.to_spaced(),
+            "s p a"
+        );
+
+        // Left alpha-variable DP with `.`: nasal assimilates to preceding stop ONLY across `.`
+        // (i.e. stop is at end of previous syllable, nasal starts next syllable).
+        let left_dot_alpha = Rule::new(
+            "R_LEFT_DOT_ALPHA",
+            "Nasal assimilates to stop across '.' on left",
+            vec![Pattern::Features(
+                FeaturePattern::new().with_manner(Manner::Nasal),
+            )],
+            vec![ReplacementItem::Mutate {
+                source_index: 0,
+                mutation: SegmentMutation::new()
+                    .with_var(FeatureVar::same(FeatureField::Place, "α")),
+            }],
+            vec![
+                ContextElement::Segment(Pattern::Constrained(
+                    ConstrainedPattern::new(PatternBase::Features(
+                        FeaturePattern::new().with_manner(Manner::Stop),
+                    ))
+                    .with_var(FeatureVar::same(FeatureField::Place, "α")),
+                )),
+                ContextElement::SyllableBoundary,
+            ],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        // `ak.na`: `k` precedes `.` before `n` -> `a k ŋ a`.
+        // `k n a`: single syllable `kna`, no `.` between `k` and `n` -> stays `k n a`.
+        assert_eq!(
+            apply_rule(&Word::from_spaced("a k n a", &inv)?, &left_dot_alpha, &inv)?.to_spaced(),
+            "a k ŋ a"
+        );
+        assert_eq!(
+            apply_rule(&Word::from_spaced("k n a", &inv)?, &left_dot_alpha, &inv)?.to_spaced(),
+            "k n a"
+        );
+
+        // Right alpha-variable DP with `.` must reject when no boundary separates nasal and stop.
+        let right_dot_alpha = Rule::new(
+            "R_RIGHT_DOT_ALPHA",
+            "Nasal assimilates to stop across '.' on right",
+            vec![Pattern::Features(
+                FeaturePattern::new().with_manner(Manner::Nasal),
+            )],
+            vec![ReplacementItem::Mutate {
+                source_index: 0,
+                mutation: SegmentMutation::new()
+                    .with_var(FeatureVar::same(FeatureField::Place, "α")),
+            }],
+            vec![],
+            vec![
+                ContextElement::SyllableBoundary,
+                ContextElement::Segment(Pattern::Constrained(
+                    ConstrainedPattern::new(PatternBase::Features(
+                        FeaturePattern::new().with_manner(Manner::Stop),
+                    ))
+                    .with_var(FeatureVar::same(FeatureField::Place, "α")),
+                )),
+            ],
+            ApplicationMode::Simultaneous,
+        )?;
+        // `an.ka`: `.` between `n` and `k` -> `a ŋ k a`; `a n k`: coda `nk`, no `.` -> `a n k`.
+        assert_eq!(
+            apply_rule(&Word::from_spaced("a n k a", &inv)?, &right_dot_alpha, &inv)?.to_spaced(),
+            "a ŋ k a"
+        );
+        assert_eq!(
+            apply_rule(&Word::from_spaced("a n k", &inv)?, &right_dot_alpha, &inv)?.to_spaced(),
+            "a n k"
+        );
+
+        // Alpha-variable DP path with `SyllableMatch` predicate on the variable-bearing stop:
+        // assimilate nasal only to a stop in a CLOSED syllable (`an.kam` vs `an.ka`).
+        let alpha_with_syl_pred = Rule::new(
+            "R_ALPHA_SYL_PRED",
+            "Nasal assimilates to stop in closed syllable",
+            vec![Pattern::Features(
+                FeaturePattern::new().with_manner(Manner::Nasal),
+            )],
+            vec![ReplacementItem::Mutate {
+                source_index: 0,
+                mutation: SegmentMutation::new()
+                    .with_var(FeatureVar::same(FeatureField::Place, "α")),
+            }],
+            vec![],
+            vec![ContextElement::Segment(Pattern::Constrained(
+                ConstrainedPattern::new(PatternBase::Features(
+                    FeaturePattern::new().with_manner(Manner::Stop),
+                ))
+                .with_syllable(SyllableMatch::new().with_open(false))
+                .with_var(FeatureVar::same(FeatureField::Place, "α")),
+            ))],
+            ApplicationMode::Simultaneous,
+        )?;
+        assert_eq!(
+            apply_rule(
+                &Word::from_spaced("a n k a m", &inv)?,
+                &alpha_with_syl_pred,
+                &inv
+            )?
+            .to_spaced(),
+            "a ŋ k a m"
+        );
+        assert_eq!(
+            apply_rule(
+                &Word::from_spaced("a n k a", &inv)?,
+                &alpha_with_syl_pred,
+                &inv
+            )?
+            .to_spaced(),
+            "a n k a"
+        );
+
+        // 3. `# . _` and `_ . #` match words with >= 1 syllable and reject 0-syllable words;
+        // `. # _` and `_ # .` fail construction with `MisplacedWordBoundary`.
+        let hash_dot_left = Rule::new(
+            "R_HASH_DOT_L",
+            "p > b / # . _",
+            vec![Pattern::Literal("p".to_owned())],
+            vec![ReplacementItem::Literal("b".to_owned())],
+            vec![
+                ContextElement::WordBoundary,
+                ContextElement::SyllableBoundary,
+            ],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        assert_eq!(
+            apply_rule(&Word::from_spaced("p a", &inv)?, &hash_dot_left, &inv)?.to_spaced(),
+            "b a"
+        );
+        assert_eq!(
+            apply_rule(&Word::from_spaced("p t", &inv)?, &hash_dot_left, &inv)?.to_spaced(),
+            "p t"
+        );
+        let dot_hash_right = Rule::new(
+            "R_DOT_HASH_R",
+            "a > e / _ . #",
+            vec![Pattern::Literal("a".to_owned())],
+            vec![ReplacementItem::Literal("e".to_owned())],
+            vec![],
+            vec![
+                ContextElement::SyllableBoundary,
+                ContextElement::WordBoundary,
+            ],
+            ApplicationMode::Simultaneous,
+        )?;
+        assert_eq!(
+            apply_rule(&Word::from_spaced("p a", &inv)?, &dot_hash_right, &inv)?.to_spaced(),
+            "p e"
+        );
+        assert_eq!(
+            Rule::new(
+                "R_BAD_DOT_HASH",
+                ". # _",
+                vec![Pattern::Literal("p".to_owned())],
+                vec![ReplacementItem::Literal("b".to_owned())],
+                vec![
+                    ContextElement::SyllableBoundary,
+                    ContextElement::WordBoundary,
+                ],
+                vec![],
+                ApplicationMode::Simultaneous,
+            ),
+            Err(RuleError::MisplacedWordBoundary {
+                rule_id: "R_BAD_DOT_HASH".to_owned(),
+            })
+        );
+        assert_eq!(
+            Rule::new(
+                "R_BAD_HASH_DOT",
+                "_ # .",
+                vec![Pattern::Literal("a".to_owned())],
+                vec![ReplacementItem::Literal("e".to_owned())],
+                vec![],
+                vec![
+                    ContextElement::WordBoundary,
+                    ContextElement::SyllableBoundary,
+                ],
+                ApplicationMode::Simultaneous,
+            ),
+            Err(RuleError::MisplacedWordBoundary {
+                rule_id: "R_BAD_HASH_DOT".to_owned(),
+            })
+        );
+
+        // 4. Dynamic re-syllabification in LeftToRight (N >= 1 rewrite AND 0 -> 1 insertion,
+        // including 0-to-1 syllable creation) and RightToLeft (0 -> 1 insertion).
+        // LTR N >= 1: `t > ∅ / _ .` on `a t t a` (`at.ta`) vs `a t a` (`a.ta`) isn't cascading,
+        // so use `s > ∅` in closed syllable vs `p > a`:
+        // Rule LTR: `[+stop, +closed] > a` on `p a s t a` (`pas.ta`):
+        // - at index 0 (`p`, in closed `pas`), rewrites `p` -> `a` -> `a a s t a` (`a.as.ta`).
+        // Better: Rule LTR `s > ∅ / _ t` doesn't use syllables; use `a > ∅ / _ .` vs:
+        // Rule LTR: `t > ∅` on `p a t a`? Even simpler:
+        // Rule LTR: `[+open] > ∅ / . _`? No, test feeding/bleeding on `p a t k a` (`pat.ka`):
+        // Rule LTR: `k > ∅ / . _` vs `t > ∅ / _ .`:
+        // Consider `p t a`:
+        // Rule LTR: `p > a / . _` (in `p t a`, `p` is at `. _`, rewrites to `a` -> `a t a` (`a.ta`),
+        // now `t` is at `. _`!) -> use `[stop, -voiced] > a / . _` on `p t a`:
+        // - Simultaneous: only `p` is at `. _` in `p t a` -> `a t a`.
+        // - LeftToRight: `p` -> `a` -> re-syllabifies `a t a` (`a.ta`), now `t` IS at `. _` -> `a a a`!
+        let ltr_onset_vocalize = Rule::new(
+            "R_LTR_RESYL",
+            "[-voiced, stop] > a / . _ (LTR)",
+            vec![Pattern::Features(
+                FeaturePattern::new()
+                    .with_manner(Manner::Stop)
+                    .with_voiced(false),
+            )],
+            vec![ReplacementItem::Literal("a".to_owned())],
+            vec![ContextElement::SyllableBoundary],
+            vec![],
+            ApplicationMode::LeftToRight,
+        )?;
+        let sim_onset_vocalize = Rule::new(
+            "R_SIM_RESYL",
+            "[-voiced, stop] > a / . _ (SIM)",
+            vec![Pattern::Features(
+                FeaturePattern::new()
+                    .with_manner(Manner::Stop)
+                    .with_voiced(false),
+            )],
+            vec![ReplacementItem::Literal("a".to_owned())],
+            vec![ContextElement::SyllableBoundary],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        let pta = Word::from_spaced("p t a", &inv)?;
+        assert_eq!(
+            apply_rule(&pta, &sim_onset_vocalize, &inv)?.to_spaced(),
+            "a t a"
+        );
+        assert_eq!(
+            apply_rule(&pta, &ltr_onset_vocalize, &inv)?.to_spaced(),
+            "a a a"
+        );
+
+        // LTR 0 -> 1 insertion triggering 0-to-1 syllable creation and subsequent `.` match:
+        // Rule LTR: `∅ > a / # _ p | . _ t` on `p t` (0 syllables initially!):
+        // - gap 0 (`# _ p`): inserts `a` -> `a p t` (now 1 syllable `apt`, boundaries at 0 and 3).
+        // - gap 2 (after `p`, before `t`): not a boundary.
+        // Better: `∅ > a / # _ | . _ t` on `t`? Even cleaner:
+        // On `p k t` with `∅ > a / # _ p | _ .`? Wait: on `p a t` with `∅ > a / p _ t` -> creates `.`!
+        // On `p t k` (0 syllables): Rule LTR `∅ > a / # _ p | . _ #`:
+        // - gap 0: `# _ p` matches -> inserts `a` -> `a p t k` (now 1 syllable `aptk`, boundary at end!).
+        // - gap 4 (end of word): `. _ #` matches ONLY if LTR re-syllabified after inserting `a`!
+        let ltr_ins_resyl = Rule::with_environments(
+            "R_LTR_INS_RESYL",
+            "Insert /a/ at #_p or ._# (LTR)",
+            vec![],
+            vec![ReplacementItem::Literal("a".to_owned())],
+            vec![
+                Environment::new(
+                    vec![ContextElement::WordBoundary],
+                    vec![ContextElement::Segment(Pattern::Literal("p".to_owned()))],
+                ),
+                Environment::new(
+                    vec![ContextElement::SyllableBoundary],
+                    vec![ContextElement::WordBoundary],
+                ),
+            ],
+            ApplicationMode::LeftToRight,
+        )?;
+        assert_eq!(
+            apply_rule(&Word::from_spaced("p t", &inv)?, &ltr_ins_resyl, &inv)?.to_spaced(),
+            "a p t a"
+        );
+
+        // RTL 0 -> 1 insertion triggering 0-to-1 syllable creation and re-syllabification:
+        // On `p t` (0 syllables): Rule RTL `∅ > a / t _ # | # _ .`:
+        // - gap 2 (`t _ #`): inserts `a` -> `p t a` (1 syllable `pta`, boundary at 0!).
+        // - gap 0 (`# _ .`): matches ONLY if RTL re-syllabified after inserting `a`!
+        let rtl_ins_resyl = Rule::with_environments(
+            "R_RTL_INS_RESYL",
+            "Insert /a/ at t_# or #_. (RTL)",
+            vec![],
+            vec![ReplacementItem::Literal("a".to_owned())],
+            vec![
+                Environment::new(
+                    vec![ContextElement::Segment(Pattern::Literal("t".to_owned()))],
+                    vec![ContextElement::WordBoundary],
+                ),
+                Environment::new(
+                    vec![ContextElement::WordBoundary],
+                    vec![ContextElement::SyllableBoundary],
+                ),
+            ],
+            ApplicationMode::RightToLeft,
+        )?;
+        assert_eq!(
+            apply_rule(&Word::from_spaced("p t", &inv)?, &rtl_ins_resyl, &inv)?.to_spaced(),
+            "a p t a"
+        );
+
+        // 5. Cumulative `MAX_CONTEXT_STATES` budget:
+        // (a) Must NOT reset across disjunctive environment branches (`|`).
+        // 5 branches each using ~1000 states exceed 4096 cumulatively, though each branch is < 4096.
+        let non_long = Pattern::Features(FeaturePattern::new().with_long(false));
+        let alpha_place = Pattern::Constrained(
+            ConstrainedPattern::new(PatternBase::Features(FeaturePattern::new()))
+                .with_var(FeatureVar::same(FeatureField::Place, "α")),
+        );
+        let beta_manner = Pattern::Constrained(
+            ConstrainedPattern::new(PatternBase::Features(FeaturePattern::new()))
+                .with_var(FeatureVar::same(FeatureField::Manner, "β")),
+        );
+        let gamma_voiced = Pattern::Constrained(
+            ConstrainedPattern::new(PatternBase::Features(FeaturePattern::new()))
+                .with_var(FeatureVar::same(FeatureField::Voiced, "γ")),
+        );
+        // Word with diverse consonant triples -> ~30 distinct `(α, β, γ)` left bindings.
+        let diverse = Word::from_spaced(
+            "p t k b d g f s m n r p d k f t g m s b r n p k b f m t g s r d n a",
+            &inv,
+        )?;
+        let mut long_right_fast = vec![ContextElement::ZeroOrMore(non_long.clone()); 250];
+        long_right_fast.push(ContextElement::Segment(Pattern::Literal("ʔ".to_owned())));
+        long_right_fast.push(ContextElement::WordBoundary);
+
+        // (b) Multiple left-context bindings + long fast-path right context must hit the CPU cap.
+        let fast_right_dos = Rule::new(
+            "R_FAST_RIGHT_CPU_CAP",
+            "Multiple left bindings + long fast-path right context",
+            vec![Pattern::Literal("a".to_owned())],
+            vec![ReplacementItem::Literal("e".to_owned())],
+            vec![
+                ContextElement::Segment(alpha_place.clone()),
+                ContextElement::Segment(beta_manner.clone()),
+                ContextElement::Segment(gamma_voiced.clone()),
+                ContextElement::ZeroOrMore(non_long.clone()),
+            ],
+            long_right_fast,
+            ApplicationMode::Simultaneous,
+        )?;
+        assert_eq!(
+            apply_rule(&diverse, &fast_right_dos, &inv),
+            Err(EngineError::ContextStateLimitExceeded {
+                rule_id: "R_FAST_RIGHT_CPU_CAP".to_owned(),
+                limit: MAX_CONTEXT_STATES,
+            })
+        );
+
+        // (c) Budget accumulates across disjunctive `|` branches (each branch alone succeeds,
+        // 12 failing branches combined exceed `MAX_CONTEXT_STATES`).
+        let mut branch_right = vec![ContextElement::ZeroOrMore(non_long.clone()); 20];
+        branch_right.push(ContextElement::Segment(Pattern::Literal("ʔ".to_owned())));
+        let single_branch_env = Environment::new(
+            vec![
+                ContextElement::Segment(alpha_place),
+                ContextElement::Segment(beta_manner),
+                ContextElement::Segment(gamma_voiced),
+                ContextElement::ZeroOrMore(non_long),
+            ],
+            branch_right,
+        );
+        let one_branch_rule = Rule::with_environments(
+            "R_ONE_BRANCH",
+            "Single branch under budget",
+            vec![Pattern::Literal("a".to_owned())],
+            vec![ReplacementItem::Literal("e".to_owned())],
+            vec![single_branch_env.clone()],
+            ApplicationMode::Simultaneous,
+        )?;
+        assert_eq!(apply_rule(&diverse, &one_branch_rule, &inv)?, diverse);
+
+        let multi_branch_rule = Rule::with_environments(
+            "R_MULTI_BRANCH_CAP",
+            "Many branches exceed cumulative budget",
+            vec![Pattern::Literal("a".to_owned())],
+            vec![ReplacementItem::Literal("e".to_owned())],
+            vec![single_branch_env; 20],
+            ApplicationMode::Simultaneous,
+        )?;
+        assert_eq!(
+            apply_rule(&diverse, &multi_branch_rule, &inv),
+            Err(EngineError::ContextStateLimitExceeded {
+                rule_id: "R_MULTI_BRANCH_CAP".to_owned(),
+                limit: MAX_CONTEXT_STATES,
+            })
+        );
+
         Ok(())
     }
 }
