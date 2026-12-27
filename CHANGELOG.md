@@ -6,23 +6,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
+Fifth release of PhonEngine covering Milestone 8 (`M8: Syllable structure and prosodic phonology`) and pre-M8 hardening: deterministic on-demand Maximal Onset syllabification, `.` syllable boundary contexts, syllable openness/weight predicates, contextual DSL `syllable { ... }` blocks, standard-rule prosodic stress assignment (Classical Latin penultimate stress law), cumulative alpha-variable DP state/CPU budgeting, and independent MSRV `1.88` CI verification.
+
 ### Added
 
-- DSL support for Milestone 8 in `src/dsl/` (`syllable { onset: ...; coda_weight: heavy | light }` top-level block, standalone `.` syllable boundary contexts preserving `.` inside identifiers, `+open`/`-open`/`+closed`/`-closed`/`+heavy`/`-heavy`/`+light`/`-light` and `syllable=open|closed|heavy|light` predicates, `Program::syllable_config`, and `DslErrorKind` diagnostics), flat-program syllable wiring in `src/cli/mod.rs`, and the external integration suite `tests/syllables.rs` (including the full Classical Latin penultimate stress law and Romance open-syllable acceptance checks).
+- Milestone 8 specification in `SPEC.md` defining on-demand deterministic Maximal Onset syllabification (`src/phonology/syllable.rs`), `ContextElement::SyllableBoundary` (`.`), `SyllableMatch` openness/weight predicates, `apply_rule_with_syllables` / `derive_with_syllables` / `DialectTree::with_syllable_config`, the contextual DSL `syllable { ... }` block and syllable predicates, geminate consonant representation guidance, `.` identifier reservation, and standard-rule prosodic stress assignment examples.
 - `std`-only deterministic on-demand syllabification in `src/phonology/syllable.rs` (`sonority_rank`, `SyllableWeight`, `SyllableMatch`, `OnsetSlot`, `SyllableConfig`, `Syllable`, `WordSyllables`, `syllabify`) and engine integration in `src/engine/` (`ContextElement::SyllableBoundary`, `ConstrainedPattern::syllable`, `Rule::uses_syllables`, `apply_rule_with_syllables`, `derive_with_syllables`, dynamic re-syllabification in directional modes, and `DialectTree::with_syllable_config` / `syllable_config`), re-exported from `src/lib.rs`.
-- Milestone 8 specification in `SPEC.md` defining on-demand deterministic Maximal Onset syllabification (`src/phonology/syllable.rs`), `ContextElement::SyllableBoundary` (`.`), `SyllableMatch` openness/weight predicates, `apply_rule_with_syllables` / `derive_with_syllables` / `DialectTree::with_syllable_config`, the contextual DSL `syllable { ... }` block and syllable predicates, and standard-rule prosodic stress assignment examples.
+- DSL support for Milestone 8 in `src/dsl/` (`syllable { onset: ...; coda_weight: heavy | light }` top-level block, standalone `.` syllable boundary contexts preserving `.` inside identifiers, `+open`/`-open`/`+closed`/`-closed`/`+heavy`/`-heavy`/`+light`/`-light` and `syllable=open|closed|heavy|light` predicates, `Program::syllable_config`, and `DslErrorKind` diagnostics), flat-program syllable wiring in `src/cli/mod.rs`, and the external integration suite `tests/syllables.rs` (including the full Classical Latin penultimate stress law, Romance open-syllable acceptance checks, and non-default `syllable` CLI coverage across `run`, `trace`, `compare`, `verify`, and `reconstruct`).
 - Independent `MSRV check (1.88)` GitHub Actions job (`cargo +1.88.0 check --locked`) in `.github/workflows/ci.yml` without modifying the required `Build and test` job.
-- Regression tests covering French open/closed syllable outcomes (`tˈestam`, `fˈestam`, `pˈastam`, `pˈatrem`, `mˈatrem`) in `tests/examples.rs`, the five previously uncovered Milestone 7 reconstruction/engine behaviors (unified guided `parsimony_cost` scale, parsimony beam longer-form tie-breaking, non-empty parsimony fallback, left-context DP state budget, and `Optional` DP state budget), and cumulative left+right DP state budgeting.
+- Regression and mutation-killing tests covering French/Italian open/closed syllable, hiatus, and word-final outcomes (`tˈestam`, `fˈestam`, `pˈastam`, `pˈatrem`, `mˈatrem`, `kˈaptam`, `jˈam`, `kˈausam`, `mˈeum`, `dˈeum`) in `tests/examples.rs` and `tests/syllables.rs`, all five previously uncovered Milestone 7 reconstruction/engine behaviors, cumulative DP state/CPU budgeting across branches and left bindings, default/custom onset boundaries, onset/coda `SyllableMatch`, directional re-syllabification (including `0 -> 1` insertions and 0-to-1 syllable transitions), root-stage `DialectTree` custom `SyllableConfig`, all 12 DSL syllable predicate polarities, and contextual `syllable` identifiers.
+- Opened GitHub milestones `M9: Phonological analysis and CLI ergonomics`, `M10: Morphological boundaries, lexical strata, and borrowing`, `M11: Phylogenetic tree inference and sound-law discovery`, and `M12: Visual interactive interface`.
 
 ### Changed
 
-- Rewrote the four open-syllable rules in `examples/latin_to_romance.phon` (`italian::open_e_diph`, `italian::open_o_diph`, `french::open_e_diph`, `french::tonic_free_a_raising`) using `syllable { onset: C | O L }` and `.` boundaries while preserving all golden Romance, comparative, and CLI outputs.
-- Tightened `MAX_CONTEXT_STATES` in `src/engine/applier.rs` from a per-layer cap to a cumulative DP state budget across each `match_environments` evaluation so CPU and memory remain strictly bounded across multiple left-context bindings and repeated right-context layers, and updated `SPEC.md` accordingly.
-- Clarified in `SPEC.md` that guided reconstruction is a bounded deterministic heuristic that does not guarantee the global optimum (keeping total daughter loss as an example).
+- **Breaking API / DSL changes (`0.x` minor bump)**:
+  - Added enum variant `ContextElement::SyllableBoundary` (breaking for exhaustive `match` expressions outside the crate).
+  - Added public struct fields `ConstrainedPattern::syllable: SyllableMatch` and `dsl::Program::syllable_config: SyllableConfig`.
+  - Added `DslErrorKind` variants (`SyllableInSegmentDecl`, `SyllableInReplacement`, `DuplicateSyllableConfig`, `EmptySyllableConfig`, `UnknownSyllableDirective`, `DuplicateSyllableDirective`).
+  - Reserved standalone `.` for syllable boundaries in the DSL, rejecting `segment .` and `class .` declarations with a positioned `DslErrorKind::UnexpectedToken`.
+- Rewrote the four open-syllable rules in `examples/latin_to_romance.phon` (`italian::open_e_diph`, `italian::open_o_diph`, `french::open_e_diph`, `french::tonic_free_a_raising`) using `syllable { onset: C | O L }` and `/ _ . C` (preserving pre-consonantal open-syllable behavior across hiatus and word-final stressed vowels).
+- Tightened `MAX_CONTEXT_STATES` in `src/engine/applier.rs` from a per-layer cap to a cumulative DP state budget across each `match_environments` evaluation—also charging `env.right.len()` states for every left-context alpha-variable binding after the first even when the right context takes the fast path—so both CPU and memory remain strictly bounded, and updated `SPEC.md` accordingly.
+- Clarified in `SPEC.md` that guided reconstruction is a bounded deterministic heuristic that does not guarantee the global optimum (keeping total daughter loss as an example), that geminate consonants should be represented as two consecutive segments when heterosyllabic closure/weight matters, and that Maximal Onset uses onset templates or the default obstruent+liquid policy (with `sonority_rank` exposed as a helper).
+- Updated stale diagnostics and rustdocs across `src/engine/` and `src/dsl/` (`RuleError::UnconstrainedInsertion`, `DslErrorKind::FeaturesOnNonFeaturePattern`, `Pattern::Constrained`, `Program`, `Program::validate_against`, and `parse_context_branch`).
+- Bumped crate version to `0.5.0` in `Cargo.toml` / `Cargo.lock` and updated `SPEC.md`, `README.md`, `AGENTS.md`, and `.github/ISSUE_TEMPLATE/*.yml` for Milestone 8 completion and Milestones 9–12.
 
 ### Fixed
 
-- Fixed French open/closed syllable ordering and contexts in `examples/latin_to_romance.phon` by moving `preconsonantal_s_loss` after `tonic_free_a_raising` and adding `| _ O L V` to `tonic_free_a_raising`.
+- Fixed French open/closed syllable ordering and contexts in `examples/latin_to_romance.phon` by moving `tonic_free_a_raising` before `pt_simplification` and `preconsonantal_s_loss` (preventing closed-syllable `/a/` in `kˈaptam` / `rˈapta` / `pˈastam` from raising to `e`).
+- Fixed DSL parser diagnostics for `[syllable=-open]` / `[syllable=-α]` (returning `DslErrorKind::InvalidFeatureValue` instead of `UnknownFeature("syllable")`) and for alpha variables inside `syllable { onset: [...] }` (identifying the alpha variable rather than printing the intrinsic feature name).
+- Fixed a flaky `BrokenPipe` panic in `tests/cli.rs` (`run_cli`) under parallel load when error-path CLI invocations exit before draining `stdin`.
 
 ## [0.4.0] - 2026-12-23
 
@@ -109,7 +123,8 @@ First release of PhonEngine: deterministic phonological evolution and comparativ
   - `CliError` with path/stream context (`Io`, `Dsl`, `EmptyInventory`, `Tokenize`, `SpacedParse`, `Engine`, `MissingStage`, `UnexpectedStage`, `CompareRequiresDialectTree`, `DuplicateStageSelection`, `UnknownStage`, `StdinConflict`) and exit codes `0`, `1`, and `2`.
 - **Test suites**: unit tests across all public modules plus external integration suites in `tests/golden_mvp.rs`, `tests/dsl_mvp.rs`, `tests/dialect_tree.rs`, and `tests/cli.rs`.
 
-[Unreleased]: https://github.com/EGCGAP04/phonengine/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/EGCGAP04/phonengine/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/EGCGAP04/phonengine/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/EGCGAP04/phonengine/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/EGCGAP04/phonengine/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/EGCGAP04/phonengine/compare/v0.1.0...v0.2.0
