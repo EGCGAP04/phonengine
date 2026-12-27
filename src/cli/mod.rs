@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use phonengine::{
     CognateSet, CorrespondenceConfig, DialectTree, DistanceWeights, Inventory, Program,
-    ProtoHypothesis, ReconstructConfig, VerifyConfig, Word, align_cognates, derive,
+    ProtoHypothesis, ReconstructConfig, VerifyConfig, Word, align_cognates, derive_with_syllables,
     extract_correspondences, parse_program, reconstruct_batch_guided, reconstruct_batch_parsimony,
     tokenize_word, verify_proto_batch,
 };
@@ -260,11 +260,15 @@ fn run_command<R: BufRead>(
         }
         ExecutionTarget::Flat => {
             for (raw, word) in raw_words.iter().zip(words.iter()) {
-                let trace = derive(word, &program.rules, &program.inventory).map_err(|source| {
-                    CliError::Engine {
-                        word: raw.clone(),
-                        source,
-                    }
+                let trace = derive_with_syllables(
+                    word,
+                    &program.rules,
+                    &program.inventory,
+                    &program.syllable_config,
+                )
+                .map_err(|source| CliError::Engine {
+                    word: raw.clone(),
+                    source,
                 })?;
                 rows.push(RunRow {
                     input: format_word(trace.initial(), common.spaced),
@@ -316,11 +320,15 @@ fn trace_command<R: BufRead>(
         ExecutionTarget::Flat => {
             let mut rows = Vec::with_capacity(words.len());
             for (raw, word) in raw_words.iter().zip(words.iter()) {
-                let trace = derive(word, &program.rules, &program.inventory).map_err(|source| {
-                    CliError::Engine {
-                        word: raw.clone(),
-                        source,
-                    }
+                let trace = derive_with_syllables(
+                    word,
+                    &program.rules,
+                    &program.inventory,
+                    &program.syllable_config,
+                )
+                .map_err(|source| CliError::Engine {
+                    word: raw.clone(),
+                    source,
                 })?;
                 rows.push(FlatTraceRow {
                     input: format_word(trace.initial(), common.spaced),

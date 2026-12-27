@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- DSL support for Milestone 8 in `src/dsl/` (`syllable { onset: ...; coda_weight: heavy | light }` top-level block, standalone `.` syllable boundary contexts preserving `.` inside identifiers, `+open`/`-open`/`+closed`/`-closed`/`+heavy`/`-heavy`/`+light`/`-light` and `syllable=open|closed|heavy|light` predicates, `Program::syllable_config`, and `DslErrorKind` diagnostics), flat-program syllable wiring in `src/cli/mod.rs`, and the external integration suite `tests/syllables.rs` (including the full Classical Latin penultimate stress law and Romance open-syllable acceptance checks).
 - `std`-only deterministic on-demand syllabification in `src/phonology/syllable.rs` (`sonority_rank`, `SyllableWeight`, `SyllableMatch`, `OnsetSlot`, `SyllableConfig`, `Syllable`, `WordSyllables`, `syllabify`) and engine integration in `src/engine/` (`ContextElement::SyllableBoundary`, `ConstrainedPattern::syllable`, `Rule::uses_syllables`, `apply_rule_with_syllables`, `derive_with_syllables`, dynamic re-syllabification in directional modes, and `DialectTree::with_syllable_config` / `syllable_config`), re-exported from `src/lib.rs`.
 - Milestone 8 specification in `SPEC.md` defining on-demand deterministic Maximal Onset syllabification (`src/phonology/syllable.rs`), `ContextElement::SyllableBoundary` (`.`), `SyllableMatch` openness/weight predicates, `apply_rule_with_syllables` / `derive_with_syllables` / `DialectTree::with_syllable_config`, the contextual DSL `syllable { ... }` block and syllable predicates, and standard-rule prosodic stress assignment examples.
 - Independent `MSRV check (1.88)` GitHub Actions job (`cargo +1.88.0 check --locked`) in `.github/workflows/ci.yml` without modifying the required `Build and test` job.
@@ -15,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Rewrote the four open-syllable rules in `examples/latin_to_romance.phon` (`italian::open_e_diph`, `italian::open_o_diph`, `french::open_e_diph`, `french::tonic_free_a_raising`) using `syllable { onset: C | O L }` and `.` boundaries while preserving all golden Romance, comparative, and CLI outputs.
 - Tightened `MAX_CONTEXT_STATES` in `src/engine/applier.rs` from a per-layer cap to a cumulative DP state budget across each `match_environments` evaluation so CPU and memory remain strictly bounded across multiple left-context bindings and repeated right-context layers, and updated `SPEC.md` accordingly.
 - Clarified in `SPEC.md` that guided reconstruction is a bounded deterministic heuristic that does not guarantee the global optimum (keeping total daughter loss as an example).
 
