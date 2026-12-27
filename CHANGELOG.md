@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Milestone 8 specification in `SPEC.md` defining on-demand deterministic Maximal Onset syllabification (`src/phonology/syllable.rs`), `ContextElement::SyllableBoundary` (`.`), `SyllableMatch` openness/weight predicates, `apply_rule_with_syllables` / `derive_with_syllables` / `DialectTree::with_syllable_config`, the contextual DSL `syllable { ... }` block and syllable predicates, and standard-rule prosodic stress assignment examples.
 - Independent `MSRV check (1.88)` GitHub Actions job (`cargo +1.88.0 check --locked`) in `.github/workflows/ci.yml` without modifying the required `Build and test` job.
 - Regression tests covering French open/closed syllable outcomes (`tˈestam`, `fˈestam`, `pˈastam`, `pˈatrem`, `mˈatrem`) in `tests/examples.rs`, the five previously uncovered Milestone 7 reconstruction/engine behaviors (unified guided `parsimony_cost` scale, parsimony beam longer-form tie-breaking, non-empty parsimony fallback, left-context DP state budget, and `Optional` DP state budget), and cumulative left+right DP state budgeting.
 
