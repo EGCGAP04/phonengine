@@ -91,6 +91,18 @@ pub enum DslErrorKind {
     StressInSegmentDecl,
     /// Used an alpha feature variable inside a `segment` inventory declaration.
     VariableInSegmentDecl(String),
+    /// Specified a syllable openness/weight predicate inside a `segment` declaration.
+    SyllableInSegmentDecl,
+    /// Specified a syllable openness/weight predicate inside a rule replacement.
+    SyllableInReplacement,
+    /// Declared more than one `syllable { ... }` configuration block in the same program.
+    DuplicateSyllableConfig,
+    /// Declared an empty `syllable { ... }` configuration block with no directives.
+    EmptySyllableConfig,
+    /// Specified an unrecognized directive inside a `syllable { ... }` block.
+    UnknownSyllableDirective(String),
+    /// Repeated a directive inside the same `syllable { ... }` block.
+    DuplicateSyllableDirective(String),
     /// Attached intrinsic bundle features (beyond stress and alpha variables) as a `[...]`
     /// modifier on a literal or natural class pattern.
     FeaturesOnNonFeaturePattern,
@@ -181,6 +193,25 @@ impl fmt::Display for DslErrorKind {
                     f,
                     "alpha variable {var:?} cannot be used in a 'segment' declaration"
                 )
+            }
+            Self::SyllableInSegmentDecl => f.write_str(
+                "syllable openness/weight predicates cannot be specified in a 'segment' declaration",
+            ),
+            Self::SyllableInReplacement => f.write_str(
+                "syllable openness/weight predicates cannot be used in a rule replacement",
+            ),
+            Self::DuplicateSyllableConfig => {
+                f.write_str("duplicate 'syllable' configuration block (at most one per program)")
+            }
+            Self::EmptySyllableConfig => {
+                f.write_str("'syllable' block must declare at least one directive ('onset' or 'coda_weight')")
+            }
+            Self::UnknownSyllableDirective(name) => write!(
+                f,
+                "unknown directive {name:?} in 'syllable' block (expected 'onset' or 'coda_weight')"
+            ),
+            Self::DuplicateSyllableDirective(name) => {
+                write!(f, "duplicate directive {name:?} in 'syllable' block")
             }
             Self::FeaturesOnNonFeaturePattern => f.write_str(
                 "intrinsic phonological features cannot be attached to a literal or natural class pattern (only stress and alpha variables are allowed)",
@@ -391,6 +422,12 @@ mod tests {
             DslErrorKind::ClassUsedBeforeDeclaration("W".to_owned()),
             DslErrorKind::StressInSegmentDecl,
             DslErrorKind::VariableInSegmentDecl("α".to_owned()),
+            DslErrorKind::SyllableInSegmentDecl,
+            DslErrorKind::SyllableInReplacement,
+            DslErrorKind::DuplicateSyllableConfig,
+            DslErrorKind::EmptySyllableConfig,
+            DslErrorKind::UnknownSyllableDirective("foo".to_owned()),
+            DslErrorKind::DuplicateSyllableDirective("onset".to_owned()),
             DslErrorKind::FeaturesOnNonFeaturePattern,
             DslErrorKind::FeaturesOnLiteralReplacement,
         ] {

@@ -142,7 +142,8 @@ cargo run -- reconstruct examples/latin_to_romance.phon --no-rules vˈiə vˈita
     │   ├── golden_mvp.tsv
     │   ├── greek_hypotheses.tsv
     │   └── romance_cognates.tsv
-    └── golden_mvp.rs
+    ├── golden_mvp.rs
+    └── syllables.rs
 ```
 
 ## Roadmap

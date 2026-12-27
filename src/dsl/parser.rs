@@ -9,21 +9,24 @@ use crate::engine::{
 };
 use crate::phonology::{
     Backness, FeatureBundle, FeatureField, FeatureMutation, FeaturePattern, FeatureVar, FieldMatch,
-    FieldUpdate, Height, Inventory, LiteralStress, Manner, Place, Stress, StressMatch,
-    StressUpdate, SyllableMatch, VarPolarity,
+    FieldUpdate, Height, Inventory, LiteralStress, Manner, OnsetSlot, Place, Stress, StressMatch,
+    StressUpdate, SyllableConfig, SyllableMatch, SyllableWeight, VarPolarity,
 };
 
 use super::error::{DslError, DslErrorKind, Span};
 use super::lexer::{Token, TokenKind, lex};
 
-/// Complete parsed DSL program containing an optional inventory, natural classes, rules,
-/// and an optional dialect tree.
+/// Complete parsed DSL program containing an optional inventory, natural classes, syllable
+/// configuration, rules, and an optional dialect tree.
 #[derive(Debug, Clone, Default)]
 pub struct Program {
     /// Segment inventory populated from `segment` declarations (empty if none are present).
     pub inventory: Inventory,
     /// Declared natural classes keyed deterministically by name.
     pub classes: BTreeMap<String, NaturalClass>,
+    /// Syllable structure configuration parsed from an optional `syllable { ... }` block
+    /// (defaults to [`SyllableConfig::default`] when omitted).
+    pub syllable_config: SyllableConfig,
     /// Ordered top-level phonological rules (empty when `stage` blocks are declared).
     pub rules: Vec<Rule>,
     /// Rooted chronological dialect tree populated from `stage` blocks, if present.
@@ -44,6 +47,7 @@ impl PartialEq for Program {
     fn eq(&self, other: &Self) -> bool {
         self.inventory == other.inventory
             && self.classes == other.classes
+            && self.syllable_config == other.syllable_config
             && self.rules == other.rules
             && self.dialect_tree == other.dialect_tree
     }
@@ -118,6 +122,23 @@ impl ParsedStress {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryKey {
+    Feature(FeatureField),
+    SyllableOpen,
+    SyllableWeight,
+}
+
+impl EntryKey {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Feature(field) => field.name(),
+            Self::SyllableOpen => "syllable openness",
+            Self::SyllableWeight => "syllable weight",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FeatureValue {
     Manner(Manner),
@@ -126,19 +147,41 @@ enum FeatureValue {
     Backness(Option<Backness>),
     Bool(bool),
     Stress(ParsedStress),
+    SyllableOpen(bool),
+    SyllableWeight(SyllableWeight),
     Var { name: String, polarity: VarPolarity },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FeatureEntry {
-    field: FeatureField,
+    key: EntryKey,
     value: FeatureValue,
     span: Span,
 }
 
 impl FeatureEntry {
-    const fn new(field: FeatureField, value: FeatureValue, span: Span) -> Self {
-        Self { field, value, span }
+    const fn feature(field: FeatureField, value: FeatureValue, span: Span) -> Self {
+        Self {
+            key: EntryKey::Feature(field),
+            value,
+            span,
+        }
+    }
+
+    const fn syllable_open(open: bool, span: Span) -> Self {
+        Self {
+            key: EntryKey::SyllableOpen,
+            value: FeatureValue::SyllableOpen(open),
+            span,
+        }
+    }
+
+    const fn syllable_weight(weight: SyllableWeight, span: Span) -> Self {
+        Self {
+            key: EntryKey::SyllableWeight,
+            value: FeatureValue::SyllableWeight(weight),
+            span,
+        }
     }
 }
 
@@ -292,6 +335,8 @@ struct Parser {
     cursor: usize,
     inventory: Inventory,
     classes: BTreeMap<String, NaturalClass>,
+    syllable_config: SyllableConfig,
+    has_syllable_config: bool,
     rules: Vec<Rule>,
     rule_ids: BTreeSet<String>,
     stages: Vec<(DialectNode, Span, Span)>,
@@ -305,6 +350,8 @@ impl Parser {
             cursor: 0,
             inventory: Inventory::new(),
             classes: BTreeMap::new(),
+            syllable_config: SyllableConfig::default(),
+            has_syllable_config: false,
             rules: Vec::new(),
             rule_ids: BTreeSet::new(),
             stages: Vec::new(),
@@ -441,6 +488,7 @@ impl Parser {
                 TokenKind::Eof => break,
                 TokenKind::Segment => self.parse_segment_decl()?,
                 TokenKind::Class => self.parse_class_decl()?,
+                TokenKind::Ident(kw) if kw == "syllable" => self.parse_syllable_decl()?,
                 TokenKind::Rule => {
                     if !self.stages.is_empty() {
                         return Err(DslError::new(
@@ -465,8 +513,9 @@ impl Parser {
                 other => {
                     return Err(DslError::new(
                         DslErrorKind::UnexpectedToken {
-                            expected: "'segment', 'class', 'rule', or 'stage' declaration"
-                                .to_owned(),
+                            expected:
+                                "'segment', 'class', 'syllable', 'rule', or 'stage' declaration"
+                                    .to_owned(),
                             found: other.to_string(),
                         },
                         self.peek().span,
@@ -503,16 +552,18 @@ impl Parser {
             }
 
             let fallback_span = combined_span.unwrap_or(EOF_TOKEN.span);
-            let tree = DialectTree::new(nodes).map_err(|err| {
-                let span = dialect_error_span(&err, &spans, fallback_span);
-                DslError::new(DslErrorKind::InvalidDialectTree(err), span)
-            })?;
+            let tree = DialectTree::with_syllable_config(nodes, self.syllable_config.clone())
+                .map_err(|err| {
+                    let span = dialect_error_span(&err, &spans, fallback_span);
+                    DslError::new(DslErrorKind::InvalidDialectTree(err), span)
+                })?;
             Some(tree)
         };
 
         let program = Program {
             inventory: std::mem::take(&mut self.inventory),
             classes: std::mem::take(&mut self.classes),
+            syllable_config: std::mem::take(&mut self.syllable_config),
             rules: std::mem::take(&mut self.rules),
             dialect_tree,
             symbol_refs: std::mem::take(&mut self.symbol_refs),
@@ -605,7 +656,13 @@ impl Parser {
                         entry.span,
                     ));
                 }
-                FeatureValue::Manner(m) if entry.field == FeatureField::Manner => {
+                FeatureValue::SyllableOpen(_) | FeatureValue::SyllableWeight(_) => {
+                    return Err(DslError::new(
+                        DslErrorKind::SyllableInSegmentDecl,
+                        entry.span,
+                    ));
+                }
+                FeatureValue::Manner(m) if entry.key == EntryKey::Feature(FeatureField::Manner) => {
                     manner = Some(*m);
                 }
                 _ => {}
@@ -634,18 +691,38 @@ impl Parser {
         };
 
         for entry in entries {
-            match (entry.field, entry.value) {
-                (FeatureField::Manner, FeatureValue::Manner(m)) => bundle.manner = m,
-                (FeatureField::Place, FeatureValue::Place(p)) => bundle.place = p,
-                (FeatureField::Height, FeatureValue::Height(h)) => bundle.height = h,
-                (FeatureField::Backness, FeatureValue::Backness(b)) => bundle.backness = b,
-                (FeatureField::Voiced, FeatureValue::Bool(v)) => bundle.voiced = v,
-                (FeatureField::Aspirated, FeatureValue::Bool(v)) => bundle.aspirated = v,
-                (FeatureField::Palatalized, FeatureValue::Bool(v)) => bundle.palatalized = v,
-                (FeatureField::Labialized, FeatureValue::Bool(v)) => bundle.labialized = v,
-                (FeatureField::Rounded, FeatureValue::Bool(v)) => bundle.rounded = v,
-                (FeatureField::Syllabic, FeatureValue::Bool(v)) => bundle.syllabic = v,
-                (FeatureField::Long, FeatureValue::Bool(v)) => bundle.long = v,
+            match (entry.key, entry.value) {
+                (EntryKey::Feature(FeatureField::Manner), FeatureValue::Manner(m)) => {
+                    bundle.manner = m;
+                }
+                (EntryKey::Feature(FeatureField::Place), FeatureValue::Place(p)) => {
+                    bundle.place = p;
+                }
+                (EntryKey::Feature(FeatureField::Height), FeatureValue::Height(h)) => {
+                    bundle.height = h;
+                }
+                (EntryKey::Feature(FeatureField::Backness), FeatureValue::Backness(b)) => {
+                    bundle.backness = b;
+                }
+                (EntryKey::Feature(FeatureField::Voiced), FeatureValue::Bool(v)) => {
+                    bundle.voiced = v;
+                }
+                (EntryKey::Feature(FeatureField::Aspirated), FeatureValue::Bool(v)) => {
+                    bundle.aspirated = v;
+                }
+                (EntryKey::Feature(FeatureField::Palatalized), FeatureValue::Bool(v)) => {
+                    bundle.palatalized = v;
+                }
+                (EntryKey::Feature(FeatureField::Labialized), FeatureValue::Bool(v)) => {
+                    bundle.labialized = v;
+                }
+                (EntryKey::Feature(FeatureField::Rounded), FeatureValue::Bool(v)) => {
+                    bundle.rounded = v;
+                }
+                (EntryKey::Feature(FeatureField::Syllabic), FeatureValue::Bool(v)) => {
+                    bundle.syllabic = v;
+                }
+                (EntryKey::Feature(FeatureField::Long), FeatureValue::Bool(v)) => bundle.long = v,
                 _ => {}
             }
         }
@@ -711,6 +788,248 @@ impl Parser {
             },
         );
         Ok(())
+    }
+
+    fn parse_syllable_decl(&mut self) -> Result<(), DslError> {
+        let kw_span = self.advance().span;
+        if self.has_syllable_config {
+            return Err(DslError::new(
+                DslErrorKind::DuplicateSyllableConfig,
+                kw_span,
+            ));
+        }
+
+        let open_span = self.expect_token(&TokenKind::LBrace, "'{'")?;
+        let mut allowed_onsets: Option<Vec<Vec<OnsetSlot>>> = None;
+        let mut coda_is_heavy: Option<bool> = None;
+
+        loop {
+            self.skip_newlines();
+            if matches!(self.peek_kind(), TokenKind::RBrace) {
+                break;
+            }
+            let (directive, dir_span) =
+                self.expect_ident("syllable directive ('onset' or 'coda_weight')")?;
+            self.expect_token(&TokenKind::Colon, "':'")?;
+
+            match directive.as_str() {
+                "onset" => {
+                    if allowed_onsets.is_some() {
+                        return Err(DslError::new(
+                            DslErrorKind::DuplicateSyllableDirective(directive),
+                            dir_span,
+                        ));
+                    }
+                    let templates = self.parse_onset_templates()?;
+                    allowed_onsets = Some(templates);
+                    self.expect_rule_end(true)?;
+                }
+                "coda_weight" => {
+                    if coda_is_heavy.is_some() {
+                        return Err(DslError::new(
+                            DslErrorKind::DuplicateSyllableDirective(directive),
+                            dir_span,
+                        ));
+                    }
+                    let (val, val_span) = self.expect_ident("'heavy' or 'light'")?;
+                    let heavy = match val.as_str() {
+                        "heavy" => true,
+                        "light" => false,
+                        _ => {
+                            return Err(DslError::new(
+                                DslErrorKind::InvalidFeatureValue {
+                                    field: "coda_weight".to_owned(),
+                                    value: val,
+                                },
+                                val_span,
+                            ));
+                        }
+                    };
+                    coda_is_heavy = Some(heavy);
+                    self.expect_rule_end(true)?;
+                }
+                _ => {
+                    return Err(DslError::new(
+                        DslErrorKind::UnknownSyllableDirective(directive),
+                        dir_span,
+                    ));
+                }
+            }
+        }
+
+        let close_span = self.expect_token(&TokenKind::RBrace, "'}'")?;
+        self.expect_line_end()?;
+
+        if allowed_onsets.is_none() && coda_is_heavy.is_none() {
+            return Err(DslError::new(
+                DslErrorKind::EmptySyllableConfig,
+                open_span.merge(close_span),
+            ));
+        }
+
+        self.syllable_config = SyllableConfig {
+            allowed_onsets,
+            coda_is_heavy: coda_is_heavy.unwrap_or(true),
+        };
+        self.has_syllable_config = true;
+        Ok(())
+    }
+
+    fn parse_onset_templates(&mut self) -> Result<Vec<Vec<OnsetSlot>>, DslError> {
+        let mut templates = Vec::new();
+        loop {
+            let mut branch = Vec::new();
+            while !matches!(
+                self.peek_kind(),
+                TokenKind::Pipe | TokenKind::Newline | TokenKind::RBrace | TokenKind::Eof
+            ) {
+                let slot = self.parse_onset_slot()?;
+                branch.push(slot);
+            }
+            if branch.is_empty() {
+                let tok = self.peek();
+                return Err(if tok.kind == TokenKind::Eof {
+                    DslError::new(
+                        DslErrorKind::UnexpectedEof {
+                            expected: "onset slot (symbol, class, or '[...]')".to_owned(),
+                        },
+                        tok.span,
+                    )
+                } else {
+                    DslError::new(
+                        DslErrorKind::UnexpectedToken {
+                            expected: "onset slot (symbol, class, or '[...]')".to_owned(),
+                            found: tok.kind.to_string(),
+                        },
+                        tok.span,
+                    )
+                });
+            }
+            templates.push(branch);
+
+            if matches!(self.peek_kind(), TokenKind::Pipe) {
+                self.advance();
+                self.skip_newlines();
+            } else if matches!(self.peek_kind(), TokenKind::Newline)
+                && matches!(self.peek_non_newline_kind(), TokenKind::Pipe)
+            {
+                self.skip_newlines();
+                self.advance();
+                self.skip_newlines();
+            } else {
+                break;
+            }
+        }
+        Ok(templates)
+    }
+
+    fn parse_onset_slot(&mut self) -> Result<OnsetSlot, DslError> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::Ident(sym) => {
+                self.advance();
+                if matches!(self.peek_kind(), TokenKind::LBracket)
+                    && self.peek().span.start == tok.span.end
+                {
+                    return Err(DslError::new(
+                        DslErrorKind::UnexpectedToken {
+                            expected: "whitespace or next onset slot (modifiers '[...]' are not allowed on onset symbols/classes)".to_owned(),
+                            found: "'['".to_owned(),
+                        },
+                        self.peek().span,
+                    ));
+                }
+                if let Some(class) = self.classes.get(&sym) {
+                    Ok(OnsetSlot::Class(class.members.clone()))
+                } else {
+                    self.record_symbol(sym.clone(), tok.span, true);
+                    Ok(OnsetSlot::Literal(sym))
+                }
+            }
+            TokenKind::LBracket => {
+                let (entries, _) = self.parse_feature_entries(false)?;
+                let mut fp = FeaturePattern::new();
+                for entry in entries {
+                    match (entry.key, entry.value) {
+                        (EntryKey::Feature(FeatureField::Manner), FeatureValue::Manner(m)) => {
+                            fp.manner = Some(m);
+                        }
+                        (EntryKey::Feature(FeatureField::Place), FeatureValue::Place(Some(p))) => {
+                            fp.place = FieldMatch::Is(p);
+                        }
+                        (EntryKey::Feature(FeatureField::Place), FeatureValue::Place(None)) => {
+                            fp.place = FieldMatch::IsNone;
+                        }
+                        (
+                            EntryKey::Feature(FeatureField::Height),
+                            FeatureValue::Height(Some(h)),
+                        ) => {
+                            fp.height = FieldMatch::Is(h);
+                        }
+                        (EntryKey::Feature(FeatureField::Height), FeatureValue::Height(None)) => {
+                            fp.height = FieldMatch::IsNone;
+                        }
+                        (
+                            EntryKey::Feature(FeatureField::Backness),
+                            FeatureValue::Backness(Some(b)),
+                        ) => {
+                            fp.backness = FieldMatch::Is(b);
+                        }
+                        (
+                            EntryKey::Feature(FeatureField::Backness),
+                            FeatureValue::Backness(None),
+                        ) => {
+                            fp.backness = FieldMatch::IsNone;
+                        }
+                        (EntryKey::Feature(FeatureField::Voiced), FeatureValue::Bool(v)) => {
+                            fp.voiced = Some(v);
+                        }
+                        (EntryKey::Feature(FeatureField::Aspirated), FeatureValue::Bool(v)) => {
+                            fp.aspirated = Some(v);
+                        }
+                        (EntryKey::Feature(FeatureField::Palatalized), FeatureValue::Bool(v)) => {
+                            fp.palatalized = Some(v);
+                        }
+                        (EntryKey::Feature(FeatureField::Labialized), FeatureValue::Bool(v)) => {
+                            fp.labialized = Some(v);
+                        }
+                        (EntryKey::Feature(FeatureField::Rounded), FeatureValue::Bool(v)) => {
+                            fp.rounded = Some(v);
+                        }
+                        (EntryKey::Feature(FeatureField::Syllabic), FeatureValue::Bool(v)) => {
+                            fp.syllabic = Some(v);
+                        }
+                        (EntryKey::Feature(FeatureField::Long), FeatureValue::Bool(v)) => {
+                            fp.long = Some(v);
+                        }
+                        _ => {
+                            return Err(DslError::new(
+                                DslErrorKind::UnexpectedToken {
+                                    expected: "intrinsic phonological feature in syllable onset"
+                                        .to_owned(),
+                                    found: entry.key.name().to_owned(),
+                                },
+                                entry.span,
+                            ));
+                        }
+                    }
+                }
+                Ok(OnsetSlot::Features(fp))
+            }
+            TokenKind::Eof => Err(DslError::new(
+                DslErrorKind::UnexpectedEof {
+                    expected: "onset slot (symbol, class, or '[...]')".to_owned(),
+                },
+                tok.span,
+            )),
+            other => Err(DslError::new(
+                DslErrorKind::UnexpectedToken {
+                    expected: "onset slot (symbol, class, or '[...]')".to_owned(),
+                    found: other.to_string(),
+                },
+                tok.span,
+            )),
+        }
     }
 
     fn parse_rule_decl(
@@ -1053,6 +1372,15 @@ impl Parser {
                     let open_span = self.advance().span;
                     let next_tok = self.peek().clone();
                     match &next_tok.kind {
+                        TokenKind::Ident(name) if name == "." => {
+                            return Err(DslError::new(
+                                DslErrorKind::UnexpectedToken {
+                                    expected: "pattern inside '(...)'".to_owned(),
+                                    found: "'.'".to_owned(),
+                                },
+                                next_tok.span,
+                            ));
+                        }
                         TokenKind::Ident(name) => {
                             if name.contains('_') && focus_in_ident.is_none() {
                                 focus_in_ident = Some((name.clone(), next_tok.span));
@@ -1094,6 +1422,34 @@ impl Parser {
                     let dest = if saw_focus { &mut right } else { &mut left };
                     dest.push(ContextElement::Optional(pattern));
                     last_span = elem_span;
+                }
+                TokenKind::Ident(ref name) if name == "." => {
+                    self.advance();
+                    if matches!(self.peek_kind(), TokenKind::Star) {
+                        return Err(DslError::new(
+                            DslErrorKind::UnexpectedToken {
+                                expected: "pattern before '*'".to_owned(),
+                                found: "'.'".to_owned(),
+                            },
+                            tok.span.merge(self.peek().span),
+                        ));
+                    }
+                    if matches!(self.peek_kind(), TokenKind::LBracket)
+                        && self.peek().span.start == tok.span.end
+                    {
+                        return Err(DslError::new(
+                            DslErrorKind::UnexpectedToken {
+                                expected:
+                                    "context element (cannot attach '[...]' to syllable boundary '.')"
+                                        .to_owned(),
+                                found: "'['".to_owned(),
+                            },
+                            tok.span.merge(self.peek().span),
+                        ));
+                    }
+                    let dest = if saw_focus { &mut right } else { &mut left };
+                    dest.push(ContextElement::SyllableBoundary);
+                    last_span = tok.span;
                 }
                 TokenKind::Ident(_) | TokenKind::LBracket => {
                     if let TokenKind::Ident(name) = &tok.kind
@@ -1157,8 +1513,9 @@ impl Parser {
                     && self.peek().span.start == tok.span.end
                 {
                     let (entries, bracket_span) = self.parse_feature_entries(false)?;
-                    let (stress, vars) = entries_to_non_feature_constraints(entries)?;
-                    let pat = if stress == StressMatch::Any && vars.is_empty() {
+                    let (stress, syllable, vars) = entries_to_non_feature_constraints(entries)?;
+                    let pat = if stress == StressMatch::Any && syllable.is_any() && vars.is_empty()
+                    {
                         match base {
                             PatternBase::Literal(s) => Pattern::Literal(s),
                             PatternBase::Class(c) => Pattern::Class(c),
@@ -1168,7 +1525,7 @@ impl Parser {
                         Pattern::Constrained(ConstrainedPattern {
                             base,
                             stress,
-                            syllable: SyllableMatch::new(),
+                            syllable,
                             vars,
                         })
                     };
@@ -1212,45 +1569,68 @@ impl Parser {
         let mut stress = StressUpdate::Keep;
         let mut vars = Vec::new();
         for entry in entries {
-            match (entry.field, entry.value) {
-                (FeatureField::Manner, FeatureValue::Manner(m)) => features.manner = Some(m),
-                (FeatureField::Place, FeatureValue::Place(Some(p))) => {
+            match (entry.key, entry.value) {
+                (EntryKey::Feature(FeatureField::Manner), FeatureValue::Manner(m)) => {
+                    features.manner = Some(m);
+                }
+                (EntryKey::Feature(FeatureField::Place), FeatureValue::Place(Some(p))) => {
                     features.place = FieldUpdate::Set(p);
                 }
-                (FeatureField::Place, FeatureValue::Place(None)) => {
+                (EntryKey::Feature(FeatureField::Place), FeatureValue::Place(None)) => {
                     features.place = FieldUpdate::Clear;
                 }
-                (FeatureField::Height, FeatureValue::Height(Some(h))) => {
+                (EntryKey::Feature(FeatureField::Height), FeatureValue::Height(Some(h))) => {
                     features.height = FieldUpdate::Set(h);
                 }
-                (FeatureField::Height, FeatureValue::Height(None)) => {
+                (EntryKey::Feature(FeatureField::Height), FeatureValue::Height(None)) => {
                     features.height = FieldUpdate::Clear;
                 }
-                (FeatureField::Backness, FeatureValue::Backness(Some(b))) => {
+                (EntryKey::Feature(FeatureField::Backness), FeatureValue::Backness(Some(b))) => {
                     features.backness = FieldUpdate::Set(b);
                 }
-                (FeatureField::Backness, FeatureValue::Backness(None)) => {
+                (EntryKey::Feature(FeatureField::Backness), FeatureValue::Backness(None)) => {
                     features.backness = FieldUpdate::Clear;
                 }
-                (FeatureField::Voiced, FeatureValue::Bool(v)) => features.voiced = Some(v),
-                (FeatureField::Aspirated, FeatureValue::Bool(v)) => features.aspirated = Some(v),
-                (FeatureField::Palatalized, FeatureValue::Bool(v)) => {
+                (EntryKey::Feature(FeatureField::Voiced), FeatureValue::Bool(v)) => {
+                    features.voiced = Some(v);
+                }
+                (EntryKey::Feature(FeatureField::Aspirated), FeatureValue::Bool(v)) => {
+                    features.aspirated = Some(v);
+                }
+                (EntryKey::Feature(FeatureField::Palatalized), FeatureValue::Bool(v)) => {
                     features.palatalized = Some(v);
                 }
-                (FeatureField::Labialized, FeatureValue::Bool(v)) => {
+                (EntryKey::Feature(FeatureField::Labialized), FeatureValue::Bool(v)) => {
                     features.labialized = Some(v);
                 }
-                (FeatureField::Rounded, FeatureValue::Bool(v)) => features.rounded = Some(v),
-                (FeatureField::Syllabic, FeatureValue::Bool(v)) => features.syllabic = Some(v),
-                (FeatureField::Long, FeatureValue::Bool(v)) => features.long = Some(v),
-                (FeatureField::Stress, FeatureValue::Stress(ps)) => {
+                (EntryKey::Feature(FeatureField::Rounded), FeatureValue::Bool(v)) => {
+                    features.rounded = Some(v);
+                }
+                (EntryKey::Feature(FeatureField::Syllabic), FeatureValue::Bool(v)) => {
+                    features.syllabic = Some(v);
+                }
+                (EntryKey::Feature(FeatureField::Long), FeatureValue::Bool(v)) => {
+                    features.long = Some(v);
+                }
+                (EntryKey::Feature(FeatureField::Stress), FeatureValue::Stress(ps)) => {
                     stress = StressUpdate::Set(ps.to_stress());
                 }
-                (field, FeatureValue::Var { name, polarity }) => vars.push(FeatureVar {
-                    field,
-                    name,
-                    polarity,
-                }),
+                (EntryKey::Feature(field), FeatureValue::Var { name, polarity }) => {
+                    vars.push(FeatureVar {
+                        field,
+                        name,
+                        polarity,
+                    });
+                }
+                (
+                    EntryKey::SyllableOpen | EntryKey::SyllableWeight,
+                    FeatureValue::SyllableOpen(_) | FeatureValue::SyllableWeight(_),
+                ) => {
+                    return Err(DslError::new(
+                        DslErrorKind::SyllableInReplacement,
+                        entry.span,
+                    ));
+                }
                 _ => {}
             }
         }
@@ -1281,9 +1661,9 @@ impl Parser {
             }
 
             let entry = self.parse_single_feature()?;
-            if !seen_fields.insert(entry.field.name()) {
+            if !seen_fields.insert(entry.key.name()) {
                 return Err(DslError::new(
-                    DslErrorKind::DuplicateFeature(entry.field.name().to_owned()),
+                    DslErrorKind::DuplicateFeature(entry.key.name().to_owned()),
                     entry.span,
                 ));
             }
@@ -1314,24 +1694,35 @@ impl Parser {
                 let (name, name_span) = self.expect_ident("feature name")?;
                 let span = tok.span.merge(name_span);
                 if name == "stressed" {
-                    return Ok(FeatureEntry::new(
+                    return Ok(FeatureEntry::feature(
                         FeatureField::Stress,
                         FeatureValue::Stress(ParsedStress::StressedFlag),
                         span,
                     ));
                 }
+                match name.as_str() {
+                    "open" => return Ok(FeatureEntry::syllable_open(true, span)),
+                    "closed" => return Ok(FeatureEntry::syllable_open(false, span)),
+                    "heavy" => {
+                        return Ok(FeatureEntry::syllable_weight(SyllableWeight::Heavy, span));
+                    }
+                    "light" => {
+                        return Ok(FeatureEntry::syllable_weight(SyllableWeight::Light, span));
+                    }
+                    _ => {}
+                }
                 if let Some(field) = parse_bool_field(&name) {
-                    return Ok(FeatureEntry::new(field, FeatureValue::Bool(true), span));
+                    return Ok(FeatureEntry::feature(field, FeatureValue::Bool(true), span));
                 }
                 if let Some(variant) = parse_enum_variant(&name) {
-                    return Ok(FeatureEntry::new(
+                    return Ok(FeatureEntry::feature(
                         variant.field(),
                         variant.into_value(),
                         span,
                     ));
                 }
                 if let Some((var_name, field)) = parse_prefixed_greek_var(&name) {
-                    return Ok(FeatureEntry::new(
+                    return Ok(FeatureEntry::feature(
                         field,
                         FeatureValue::Var {
                             name: var_name,
@@ -1347,27 +1738,51 @@ impl Parser {
                 let (name, name_span) = self.expect_ident("feature name")?;
                 let span = tok.span.merge(name_span);
                 if name == "stressed" {
-                    return Ok(FeatureEntry::new(
+                    return Ok(FeatureEntry::feature(
                         FeatureField::Stress,
                         FeatureValue::Stress(ParsedStress::Exact(Stress::Unstressed)),
                         span,
                     ));
                 }
+                match name.as_str() {
+                    "open" => return Ok(FeatureEntry::syllable_open(false, span)),
+                    "closed" => return Ok(FeatureEntry::syllable_open(true, span)),
+                    "heavy" => {
+                        return Ok(FeatureEntry::syllable_weight(SyllableWeight::Light, span));
+                    }
+                    "light" => {
+                        return Ok(FeatureEntry::syllable_weight(SyllableWeight::Heavy, span));
+                    }
+                    "syllable" => {
+                        return Err(DslError::new(
+                            DslErrorKind::InvalidFeatureValue {
+                                field: "syllable".to_owned(),
+                                value: "-syllable".to_owned(),
+                            },
+                            span,
+                        ));
+                    }
+                    _ => {}
+                }
                 if let Some(field) = parse_bool_field(&name) {
-                    return Ok(FeatureEntry::new(field, FeatureValue::Bool(false), span));
+                    return Ok(FeatureEntry::feature(
+                        field,
+                        FeatureValue::Bool(false),
+                        span,
+                    ));
                 }
                 match name.as_str() {
-                    "place" => Ok(FeatureEntry::new(
+                    "place" => Ok(FeatureEntry::feature(
                         FeatureField::Place,
                         FeatureValue::Place(None),
                         span,
                     )),
-                    "height" => Ok(FeatureEntry::new(
+                    "height" => Ok(FeatureEntry::feature(
                         FeatureField::Height,
                         FeatureValue::Height(None),
                         span,
                     )),
-                    "backness" => Ok(FeatureEntry::new(
+                    "backness" => Ok(FeatureEntry::feature(
                         FeatureField::Backness,
                         FeatureValue::Backness(None),
                         span,
@@ -1389,7 +1804,7 @@ impl Parser {
                     _ => {
                         if let Some((var_name, field)) = parse_prefixed_greek_var(&name) {
                             if field.is_bool() {
-                                return Ok(FeatureEntry::new(
+                                return Ok(FeatureEntry::feature(
                                     field,
                                     FeatureValue::Var {
                                         name: var_name,
@@ -1436,7 +1851,7 @@ impl Parser {
                         if let Some(var_name) = parse_explicit_var_name(&val)
                             && field.is_bool()
                         {
-                            return Ok(FeatureEntry::new(
+                            return Ok(FeatureEntry::feature(
                                 field,
                                 FeatureValue::Var {
                                     name: var_name,
@@ -1458,7 +1873,7 @@ impl Parser {
                     if let Some(field) = parse_field_name(&name)
                         && let Some(var_name) = parse_explicit_var_name(&val)
                     {
-                        return Ok(FeatureEntry::new(
+                        return Ok(FeatureEntry::feature(
                             field,
                             FeatureValue::Var {
                                 name: var_name,
@@ -1470,14 +1885,14 @@ impl Parser {
                     return parse_assigned_feature(&name, &val, tok.span, span);
                 }
                 if let Some(variant) = parse_enum_variant(&name) {
-                    return Ok(FeatureEntry::new(
+                    return Ok(FeatureEntry::feature(
                         variant.field(),
                         variant.into_value(),
                         tok.span,
                     ));
                 }
                 if let Some((var_name, field)) = parse_prefixed_greek_var(&name) {
-                    return Ok(FeatureEntry::new(
+                    return Ok(FeatureEntry::feature(
                         field,
                         FeatureValue::Var {
                             name: var_name,
@@ -1489,7 +1904,17 @@ impl Parser {
                 if parse_bool_field(&name).is_some()
                     || matches!(
                         name.as_str(),
-                        "manner" | "place" | "height" | "backness" | "stress" | "stressed"
+                        "manner"
+                            | "place"
+                            | "height"
+                            | "backness"
+                            | "stress"
+                            | "stressed"
+                            | "syllable"
+                            | "open"
+                            | "closed"
+                            | "heavy"
+                            | "light"
                     )
                 {
                     return Err(DslError::new(
@@ -1522,51 +1947,76 @@ impl Parser {
 fn entries_to_pattern(entries: Vec<FeatureEntry>) -> Pattern {
     let mut fp = FeaturePattern::new();
     let mut stress = StressMatch::Any;
+    let mut syllable = SyllableMatch::new();
     let mut vars = Vec::new();
     for entry in entries {
-        match (entry.field, entry.value) {
-            (FeatureField::Manner, FeatureValue::Manner(m)) => fp.manner = Some(m),
-            (FeatureField::Place, FeatureValue::Place(Some(p))) => {
+        match (entry.key, entry.value) {
+            (EntryKey::Feature(FeatureField::Manner), FeatureValue::Manner(m)) => {
+                fp.manner = Some(m);
+            }
+            (EntryKey::Feature(FeatureField::Place), FeatureValue::Place(Some(p))) => {
                 fp.place = FieldMatch::Is(p);
             }
-            (FeatureField::Place, FeatureValue::Place(None)) => {
+            (EntryKey::Feature(FeatureField::Place), FeatureValue::Place(None)) => {
                 fp.place = FieldMatch::IsNone;
             }
-            (FeatureField::Height, FeatureValue::Height(Some(h))) => {
+            (EntryKey::Feature(FeatureField::Height), FeatureValue::Height(Some(h))) => {
                 fp.height = FieldMatch::Is(h);
             }
-            (FeatureField::Height, FeatureValue::Height(None)) => {
+            (EntryKey::Feature(FeatureField::Height), FeatureValue::Height(None)) => {
                 fp.height = FieldMatch::IsNone;
             }
-            (FeatureField::Backness, FeatureValue::Backness(Some(b))) => {
+            (EntryKey::Feature(FeatureField::Backness), FeatureValue::Backness(Some(b))) => {
                 fp.backness = FieldMatch::Is(b);
             }
-            (FeatureField::Backness, FeatureValue::Backness(None)) => {
+            (EntryKey::Feature(FeatureField::Backness), FeatureValue::Backness(None)) => {
                 fp.backness = FieldMatch::IsNone;
             }
-            (FeatureField::Voiced, FeatureValue::Bool(v)) => fp.voiced = Some(v),
-            (FeatureField::Aspirated, FeatureValue::Bool(v)) => fp.aspirated = Some(v),
-            (FeatureField::Palatalized, FeatureValue::Bool(v)) => fp.palatalized = Some(v),
-            (FeatureField::Labialized, FeatureValue::Bool(v)) => fp.labialized = Some(v),
-            (FeatureField::Rounded, FeatureValue::Bool(v)) => fp.rounded = Some(v),
-            (FeatureField::Syllabic, FeatureValue::Bool(v)) => fp.syllabic = Some(v),
-            (FeatureField::Long, FeatureValue::Bool(v)) => fp.long = Some(v),
-            (FeatureField::Stress, FeatureValue::Stress(ps)) => stress = ps.to_match(),
-            (field, FeatureValue::Var { name, polarity }) => vars.push(FeatureVar {
-                field,
-                name,
-                polarity,
-            }),
+            (EntryKey::Feature(FeatureField::Voiced), FeatureValue::Bool(v)) => {
+                fp.voiced = Some(v);
+            }
+            (EntryKey::Feature(FeatureField::Aspirated), FeatureValue::Bool(v)) => {
+                fp.aspirated = Some(v);
+            }
+            (EntryKey::Feature(FeatureField::Palatalized), FeatureValue::Bool(v)) => {
+                fp.palatalized = Some(v);
+            }
+            (EntryKey::Feature(FeatureField::Labialized), FeatureValue::Bool(v)) => {
+                fp.labialized = Some(v);
+            }
+            (EntryKey::Feature(FeatureField::Rounded), FeatureValue::Bool(v)) => {
+                fp.rounded = Some(v);
+            }
+            (EntryKey::Feature(FeatureField::Syllabic), FeatureValue::Bool(v)) => {
+                fp.syllabic = Some(v);
+            }
+            (EntryKey::Feature(FeatureField::Long), FeatureValue::Bool(v)) => fp.long = Some(v),
+            (EntryKey::Feature(FeatureField::Stress), FeatureValue::Stress(ps)) => {
+                stress = ps.to_match();
+            }
+            (EntryKey::SyllableOpen, FeatureValue::SyllableOpen(open)) => {
+                syllable.open = Some(open);
+            }
+            (EntryKey::SyllableWeight, FeatureValue::SyllableWeight(weight)) => {
+                syllable.weight = Some(weight);
+            }
+            (EntryKey::Feature(field), FeatureValue::Var { name, polarity }) => {
+                vars.push(FeatureVar {
+                    field,
+                    name,
+                    polarity,
+                });
+            }
             _ => {}
         }
     }
-    if stress == StressMatch::Any && vars.is_empty() {
+    if stress == StressMatch::Any && syllable.is_any() && vars.is_empty() {
         Pattern::Features(fp)
     } else {
         Pattern::Constrained(ConstrainedPattern {
             base: PatternBase::Features(fp),
             stress,
-            syllable: SyllableMatch::new(),
+            syllable,
             vars,
         })
     }
@@ -1574,17 +2024,28 @@ fn entries_to_pattern(entries: Vec<FeatureEntry>) -> Pattern {
 
 fn entries_to_non_feature_constraints(
     entries: Vec<FeatureEntry>,
-) -> Result<(StressMatch, Vec<FeatureVar>), DslError> {
+) -> Result<(StressMatch, SyllableMatch, Vec<FeatureVar>), DslError> {
     let mut stress = StressMatch::Any;
+    let mut syllable = SyllableMatch::new();
     let mut vars = Vec::new();
     for entry in entries {
-        match (entry.field, entry.value) {
-            (FeatureField::Stress, FeatureValue::Stress(ps)) => stress = ps.to_match(),
-            (field, FeatureValue::Var { name, polarity }) => vars.push(FeatureVar {
-                field,
-                name,
-                polarity,
-            }),
+        match (entry.key, entry.value) {
+            (EntryKey::Feature(FeatureField::Stress), FeatureValue::Stress(ps)) => {
+                stress = ps.to_match();
+            }
+            (EntryKey::SyllableOpen, FeatureValue::SyllableOpen(open)) => {
+                syllable.open = Some(open);
+            }
+            (EntryKey::SyllableWeight, FeatureValue::SyllableWeight(weight)) => {
+                syllable.weight = Some(weight);
+            }
+            (EntryKey::Feature(field), FeatureValue::Var { name, polarity }) => {
+                vars.push(FeatureVar {
+                    field,
+                    name,
+                    polarity,
+                });
+            }
             _ => {
                 return Err(DslError::new(
                     DslErrorKind::FeaturesOnNonFeaturePattern,
@@ -1593,18 +2054,24 @@ fn entries_to_non_feature_constraints(
             }
         }
     }
-    Ok((stress, vars))
+    Ok((stress, syllable, vars))
 }
 
 fn entries_to_literal_stress(entries: Vec<FeatureEntry>) -> Result<LiteralStress, DslError> {
     let mut stress = LiteralStress::Inherit;
     for entry in entries {
-        match (entry.field, entry.value) {
-            (FeatureField::Stress, FeatureValue::Stress(ps)) => {
+        match (entry.key, entry.value) {
+            (EntryKey::Feature(FeatureField::Stress), FeatureValue::Stress(ps)) => {
                 stress = LiteralStress::Set(ps.to_stress());
             }
-            (FeatureField::Stress, FeatureValue::Var { name, .. }) => {
+            (EntryKey::Feature(FeatureField::Stress), FeatureValue::Var { name, .. }) => {
                 stress = LiteralStress::Var(name);
+            }
+            (EntryKey::SyllableOpen | EntryKey::SyllableWeight, _) => {
+                return Err(DslError::new(
+                    DslErrorKind::SyllableInReplacement,
+                    entry.span,
+                ));
             }
             _ => {
                 return Err(DslError::new(
@@ -1625,7 +2092,7 @@ fn parse_assigned_feature(
 ) -> Result<FeatureEntry, DslError> {
     match field_name {
         "manner" => match parse_manner(value_name) {
-            Some(m) => Ok(FeatureEntry::new(
+            Some(m) => Ok(FeatureEntry::feature(
                 FeatureField::Manner,
                 FeatureValue::Manner(m),
                 full_span,
@@ -1640,13 +2107,13 @@ fn parse_assigned_feature(
         },
         "place" => {
             if value_name == "none" {
-                Ok(FeatureEntry::new(
+                Ok(FeatureEntry::feature(
                     FeatureField::Place,
                     FeatureValue::Place(None),
                     full_span,
                 ))
             } else if let Some(p) = parse_place(value_name) {
-                Ok(FeatureEntry::new(
+                Ok(FeatureEntry::feature(
                     FeatureField::Place,
                     FeatureValue::Place(Some(p)),
                     full_span,
@@ -1663,13 +2130,13 @@ fn parse_assigned_feature(
         }
         "height" => {
             if value_name == "none" {
-                Ok(FeatureEntry::new(
+                Ok(FeatureEntry::feature(
                     FeatureField::Height,
                     FeatureValue::Height(None),
                     full_span,
                 ))
             } else if let Some(h) = parse_height(value_name) {
-                Ok(FeatureEntry::new(
+                Ok(FeatureEntry::feature(
                     FeatureField::Height,
                     FeatureValue::Height(Some(h)),
                     full_span,
@@ -1686,13 +2153,13 @@ fn parse_assigned_feature(
         }
         "backness" => {
             if value_name == "none" {
-                Ok(FeatureEntry::new(
+                Ok(FeatureEntry::feature(
                     FeatureField::Backness,
                     FeatureValue::Backness(None),
                     full_span,
                 ))
             } else if let Some(b) = parse_backness(value_name) {
-                Ok(FeatureEntry::new(
+                Ok(FeatureEntry::feature(
                     FeatureField::Backness,
                     FeatureValue::Backness(Some(b)),
                     full_span,
@@ -1708,17 +2175,17 @@ fn parse_assigned_feature(
             }
         }
         "stress" => match value_name {
-            "unstressed" => Ok(FeatureEntry::new(
+            "unstressed" => Ok(FeatureEntry::feature(
                 FeatureField::Stress,
                 FeatureValue::Stress(ParsedStress::Exact(Stress::Unstressed)),
                 full_span,
             )),
-            "primary" => Ok(FeatureEntry::new(
+            "primary" => Ok(FeatureEntry::feature(
                 FeatureField::Stress,
                 FeatureValue::Stress(ParsedStress::Exact(Stress::Primary)),
                 full_span,
             )),
-            "secondary" => Ok(FeatureEntry::new(
+            "secondary" => Ok(FeatureEntry::feature(
                 FeatureField::Stress,
                 FeatureValue::Stress(ParsedStress::Exact(Stress::Secondary)),
                 full_span,
@@ -1731,15 +2198,34 @@ fn parse_assigned_feature(
                 full_span,
             )),
         },
+        "syllable" => match value_name {
+            "open" => Ok(FeatureEntry::syllable_open(true, full_span)),
+            "closed" => Ok(FeatureEntry::syllable_open(false, full_span)),
+            "heavy" => Ok(FeatureEntry::syllable_weight(
+                SyllableWeight::Heavy,
+                full_span,
+            )),
+            "light" => Ok(FeatureEntry::syllable_weight(
+                SyllableWeight::Light,
+                full_span,
+            )),
+            _ => Err(DslError::new(
+                DslErrorKind::InvalidFeatureValue {
+                    field: "syllable".to_owned(),
+                    value: value_name.to_owned(),
+                },
+                full_span,
+            )),
+        },
         other => {
             if let Some(field) = parse_bool_field(other) {
                 return match value_name {
-                    "true" => Ok(FeatureEntry::new(
+                    "true" => Ok(FeatureEntry::feature(
                         field,
                         FeatureValue::Bool(true),
                         full_span,
                     )),
-                    "false" => Ok(FeatureEntry::new(
+                    "false" => Ok(FeatureEntry::feature(
                         field,
                         FeatureValue::Bool(false),
                         full_span,
@@ -2509,5 +2995,176 @@ mod tests {
                 }) if sym == "x"
             ));
         }
+    }
+
+    #[test]
+    fn parses_m8_syllable_block_boundaries_predicates_and_preserves_dot_identifiers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let src = r#"
+            segment p = [stop, bilabial, -voiced]
+            segment r = [rhotic, alveolar, +voiced]
+            segment a = [vowel, low, central]
+            segment e = [vowel, mid-high, front]
+            class C = { p, r }
+            class O = { p }
+            class L = { r }
+
+            syllable {
+              onset: C |
+                     O L |
+                     [stop, -voiced] r
+              coda_weight: light
+            }
+
+            stage proto.x "Proto" {
+              rule r.1:
+                a[+stressed, +open, -heavy] > e[+stressed] / _ .
+              rule r.2:
+                [vowel, syllable=closed, syllable=light] > e / . C* _ C* .
+            }
+        "#;
+        let program = parse_program(src)?;
+        assert!(!program.syllable_config.coda_is_heavy);
+        assert_eq!(
+            program
+                .syllable_config
+                .allowed_onsets
+                .as_ref()
+                .map(Vec::len),
+            Some(3)
+        );
+        let tree = program
+            .dialect_tree
+            .as_ref()
+            .ok_or("expected dialect tree")?;
+        assert_eq!(tree.syllable_config(), &program.syllable_config);
+        let stage = tree.node("proto.x").ok_or("expected stage proto.x")?;
+        assert_eq!(stage.rules().len(), 2);
+        assert_eq!(stage.rules()[0].id(), "r.1");
+        assert!(stage.rules()[0].uses_syllables());
+        assert_eq!(
+            stage.rules()[0].right_context(),
+            &[ContextElement::SyllableBoundary]
+        );
+        assert_eq!(
+            stage.rules()[1].left_context().first(),
+            Some(&ContextElement::SyllableBoundary)
+        );
+        assert_eq!(
+            stage.rules()[1].right_context().last(),
+            Some(&ContextElement::SyllableBoundary)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_m8_syllable_syntax_and_semantic_errors() {
+        assert!(matches!(
+            parse_program("syllable {}"),
+            Err(DslError {
+                kind: DslErrorKind::EmptySyllableConfig,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_program(
+                "syllable {\n  coda_weight: heavy\n}\nsyllable {\n  coda_weight: light\n}"
+            ),
+            Err(DslError {
+                kind: DslErrorKind::DuplicateSyllableConfig,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_program("syllable {\n  coda_weight: heavy\n  coda_weight: light\n}"),
+            Err(DslError {
+                kind: DslErrorKind::DuplicateSyllableDirective(d),
+                ..
+            }) if d == "coda_weight"
+        ));
+        assert!(matches!(
+            parse_program("syllable {\n  coda: C\n}"),
+            Err(DslError {
+                kind: DslErrorKind::UnknownSyllableDirective(d),
+                ..
+            }) if d == "coda"
+        ));
+        assert!(matches!(
+            parse_program("syllable {\n  coda_weight: medium\n}"),
+            Err(DslError {
+                kind: DslErrorKind::InvalidFeatureValue { field, .. },
+                ..
+            }) if field == "coda_weight"
+        ));
+        assert!(matches!(
+            parse_program("segment a = [vowel, +open]"),
+            Err(DslError {
+                kind: DslErrorKind::SyllableInSegmentDecl,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_program("rule r:\n  a > [+open]"),
+            Err(DslError {
+                kind: DslErrorKind::SyllableInReplacement,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_program("rule r:\n  a > e[+heavy]"),
+            Err(DslError {
+                kind: DslErrorKind::SyllableInReplacement,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_program("rule r:\n  [+open, +closed] > a"),
+            Err(DslError {
+                kind: DslErrorKind::DuplicateFeature(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_program("rule r:\n  [+heavy, syllable=light] > a"),
+            Err(DslError {
+                kind: DslErrorKind::DuplicateFeature(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_program("rule r:\n  a > e / _ .*"),
+            Err(DslError {
+                kind: DslErrorKind::UnexpectedToken { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_program("rule r:\n  a > e / (.) _"),
+            Err(DslError {
+                kind: DslErrorKind::UnexpectedToken { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_program("syllable {\n  onset: [stop, +open]\n}"),
+            Err(DslError {
+                kind: DslErrorKind::UnexpectedToken { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_program("segment a = [vowel]\nsyllable {\n  onset: x\n}"),
+            Err(DslError {
+                kind: DslErrorKind::UnknownSymbol(sym),
+                ..
+            }) if sym == "x"
+        ));
+        assert!(matches!(
+            parse_program("segment p = [stop, bilabial, -voiced]\nsyllable {\n  onset: C\n}\nclass C = { p }"),
+            Err(DslError {
+                kind: DslErrorKind::ClassUsedBeforeDeclaration(name),
+                ..
+            }) if name == "C"
+        ));
     }
 }
