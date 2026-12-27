@@ -11,8 +11,9 @@ pub enum RuleError {
     /// Rule identifier is empty or whitespace-only.
     EmptyId,
     /// Rule inserts segments (`target` is empty) without an anchoring context: `environments` is
-    /// empty or at least one branch lacks a `WordBoundary` or `Segment` element (contexts made only
-    /// of `ZeroOrMore` and `Optional` match at every gap and cannot anchor insertions).
+    /// empty or at least one branch lacks a `WordBoundary`, `SyllableBoundary`, or `Segment`
+    /// element (contexts made only of `ZeroOrMore` and `Optional` match at every gap and cannot
+    /// anchor insertions).
     UnconstrainedInsertion {
         /// Identifier of the invalid rule.
         rule_id: String,
@@ -93,7 +94,7 @@ impl fmt::Display for RuleError {
             Self::EmptyId => f.write_str("rule id must not be empty"),
             Self::UnconstrainedInsertion { rule_id } => write!(
                 f,
-                "rule {rule_id:?} is an unconstrained insertion: empty target requires a context with a '#' or a segment"
+                "rule {rule_id:?} is an unconstrained insertion: empty target requires a context with a '#', '.', or a segment"
             ),
             Self::MisplacedWordBoundary { rule_id } => write!(
                 f,

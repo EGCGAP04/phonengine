@@ -134,8 +134,13 @@ fn run_cli(args: &[&str], stdin_data: Option<&str>) -> Output {
     let mut child = cmd.spawn().expect("spawn phonengine binary");
     if let Some(input) = stdin_data
         && let Some(mut stdin) = child.stdin.take()
+        && let Err(err) = stdin.write_all(input.as_bytes())
     {
-        stdin.write_all(input.as_bytes()).expect("write stdin");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::BrokenPipe,
+            "write stdin failed unexpectedly: {err}"
+        );
     }
     child.wait_with_output().expect("wait for phonengine")
 }

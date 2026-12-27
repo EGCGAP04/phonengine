@@ -1,6 +1,7 @@
 // Classical Latin to Romance phonological evolution
 // Models: classical_latin -> vulgar_latin -> { italian, western_romance -> { spanish, french } }
-// Exercises M5 stress constraints/mutations, alpha variables, multi-context `|`, and optional `(X)` contexts.
+// Exercises M5 stress constraints/mutations, alpha variables, multi-context `|`, optional `(X)` contexts,
+// and M8 syllable structure (`syllable { ... }` and `.` syllable boundary contexts).
 
 // --- Segment Inventory (32 segments, strictly bijective) ---
 
@@ -96,10 +97,10 @@ stage vulgar_latin "Vulgar Latin" from classical_latin {
 
 stage italian "Italian" from vulgar_latin {
   rule open_e_diph "Italian open-syllable /ɛ/ diphthongization":
-    ɛ[+stressed] > j ɛ[+stressed] / _ .
+    ɛ[+stressed] > j ɛ[+stressed] / _ . C
 
   rule open_o_diph "Italian open-syllable /ɔ/ diphthongization":
-    ɔ[+stressed] > w ɔ[+stressed] / _ .
+    ɔ[+stressed] > w ɔ[+stressed] / _ . C
 
   rule stop_cluster_assim "Regressive stop cluster assimilation":
     [stop] > [αplace, βvoiced] / _ [stop, αplace, βvoiced]
@@ -131,16 +132,16 @@ stage french "French" from western_romance {
   rule u_fronting "French /u/ fronting":
     [vowel, high, back, +rounded] > [front]
 
-  // Must precede pt_simplification and preconsonantal_s_loss so closed-syllable
-  // sˈɛpte and tˈɛsta stay sˈɛt / tˈɛtə rather than diphthongizing.
+  // Both open-syllable rules must precede pt_simplification and preconsonantal_s_loss so
+  // closed-syllable sˈɛpte, tˈɛsta, kˈaptam, and pˈasta stay unaffected.
   rule open_e_diph "French open-syllable /ɛ/ diphthongization":
-    ɛ[+stressed] > j ɛ[+stressed] / _ .
+    ɛ[+stressed] > j ɛ[+stressed] / _ . C
+
+  rule tonic_free_a_raising "Tonic open-syllable /a/ raising":
+    a[+stressed] > e[+stressed] / _ . C
 
   rule pt_simplification "Simplification of /pt/ cluster":
     p > ∅ / _ t
-
-  rule tonic_free_a_raising "Tonic open-syllable /a/ raising":
-    a[+stressed] > e[+stressed] / _ .
 
   rule preconsonantal_s_loss "Loss of /s/ before consonant":
     s > ∅ / _ C

@@ -99,6 +99,11 @@ fn latin_to_romance_open_syllable_rules_use_dot_and_match_all_outcomes()
         ("pˈastam", "pˈasta", "pˈatə"),
         ("pˈatrem", "pˈatre", "pˈer"),
         ("mˈatrem", "mˈatre", "mˈer"),
+        ("kˈaptam", "kˈatta", "kˈatə"),
+        ("jˈam", "jˈa", "jˈa"),
+        ("kˈausam", "kˈaosa", "kˈaosə"),
+        ("mˈeum", "mˈɛo", "mˈɛ"),
+        ("dˈeum", "dˈɛo", "dˈɛ"),
         ("skˈolam", "skwˈɔla", "ekˈɔlə"),
         ("fˈaːtam", "fˈata", "fˈeə"),
     ];
@@ -304,5 +309,156 @@ fn cli_flat_run_and_trace_respect_program_syllable_config() -> Result<(), Box<dy
     let trace_stdout = String::from_utf8(trace_output.stdout)?;
     assert!(trace_stdout.contains("integrum -> ˈintegrum"));
     assert!(trace_stdout.contains("[stress_antepenult]"));
+
+    // Non-default `syllable { onset: C; coda_weight: light }` distinguishes `program.syllable_config`
+    // from `SyllableConfig::default()` in flat `run` and `trace`, and staged `compare`, `verify`,
+    // and `reconstruct`:
+    // On `patra`: default policy parses `pa.tra` (`a > e / _ .` -> `petre`), whereas `onset: C`
+    // parses `pat.ra` -> `patre`.
+    let non_default_flat_dsl = r#"
+        segment p = [stop, bilabial, -voiced]
+        segment t = [stop, alveolar, -voiced]
+        segment r = [rhotic, alveolar, +voiced]
+        segment a = [vowel, low, central]
+        segment e = [vowel, mid-high, front]
+        class C = { p, t, r }
+        syllable {
+          onset: C
+          coda_weight: light
+        }
+        rule open_a:
+          a > e / _ .
+    "#;
+    let run_flat_custom = {
+        let mut child = Command::new(bin)
+            .args(["run", "-", "patra", "pata"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            stdin.write_all(non_default_flat_dsl.as_bytes())?;
+        }
+        child.wait_with_output()?
+    };
+    assert!(
+        run_flat_custom.status.success(),
+        "flat run custom failed: {}",
+        String::from_utf8_lossy(&run_flat_custom.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(run_flat_custom.stdout)?,
+        "patra -> patre\npata -> pete\n"
+    );
+
+    let trace_flat_custom = {
+        let mut child = Command::new(bin)
+            .args(["trace", "-", "patra"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            stdin.write_all(non_default_flat_dsl.as_bytes())?;
+        }
+        child.wait_with_output()?
+    };
+    assert!(
+        trace_flat_custom.status.success(),
+        "flat trace custom failed: {}",
+        String::from_utf8_lossy(&trace_flat_custom.stderr)
+    );
+    assert!(String::from_utf8(trace_flat_custom.stdout)?.contains("patra -> patre"));
+
+    let non_default_staged_dsl = r#"
+        segment p = [stop, bilabial, -voiced]
+        segment t = [stop, alveolar, -voiced]
+        segment r = [rhotic, alveolar, +voiced]
+        segment a = [vowel, low, central]
+        segment aː = [vowel, low, central, +long]
+        segment e = [vowel, mid-high, front]
+        class C = { p, t, r }
+        syllable {
+          onset: C
+          coda_weight: light
+        }
+        stage proto {}
+        stage east from proto {
+          rule open_a:
+            a > e / _ .
+        }
+        stage west from proto {
+          rule stress_heavy:
+            [vowel, +heavy] > [+stressed]
+        }
+    "#;
+    let compare_staged = {
+        let mut child = Command::new(bin)
+            .args(["compare", "-", "patra", "aːpra"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            stdin.write_all(non_default_staged_dsl.as_bytes())?;
+        }
+        child.wait_with_output()?
+    };
+    assert!(
+        compare_staged.status.success(),
+        "staged compare custom failed: {}",
+        String::from_utf8_lossy(&compare_staged.stderr)
+    );
+    let compare_stdout = String::from_utf8(compare_staged.stdout)?;
+    assert!(compare_stdout.contains("patre"));
+    assert!(compare_stdout.contains("patra"));
+    assert!(compare_stdout.contains("ˈaːpra"));
+
+    let reconstruct_staged = {
+        let mut child = Command::new(bin)
+            .args(["reconstruct", "-", "east=patre", "west=patra", "--top", "1"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            stdin.write_all(non_default_staged_dsl.as_bytes())?;
+        }
+        child.wait_with_output()?
+    };
+    assert!(
+        reconstruct_staged.status.success(),
+        "staged reconstruct custom failed: {}",
+        String::from_utf8_lossy(&reconstruct_staged.stderr)
+    );
+    let rec_stdout = String::from_utf8(reconstruct_staged.stdout)?;
+    assert!(rec_stdout.contains("*patra"));
+    assert!(rec_stdout.contains("1/1 exact matches, total distance: 0"));
+
+    let pid = std::process::id();
+    let tmp_rules = std::env::temp_dir().join(format!("phonengine_m8_verify_custom_{pid}.phon"));
+    let tmp_hyps = std::env::temp_dir().join(format!("phonengine_m8_verify_custom_{pid}.tsv"));
+    std::fs::write(&tmp_rules, non_default_staged_dsl)?;
+    std::fs::write(
+        &tmp_hyps,
+        "id\tproto\teast\twest\npatra\tpatra\tpatre\tpatra\nlong\taːpra\taːpre\tˈaːpra\n",
+    )?;
+    let verify_out = Command::new(bin)
+        .args(["verify", "--check"])
+        .arg(&tmp_rules)
+        .arg(&tmp_hyps)
+        .output()?;
+    let _ = std::fs::remove_file(&tmp_rules);
+    let _ = std::fs::remove_file(&tmp_hyps);
+    assert!(
+        verify_out.status.success(),
+        "staged verify custom failed: {}\n{}",
+        String::from_utf8_lossy(&verify_out.stdout),
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
     Ok(())
 }

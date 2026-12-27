@@ -18,6 +18,12 @@ use super::lexer::{Token, TokenKind, lex};
 
 /// Complete parsed DSL program containing an optional inventory, natural classes, syllable
 /// configuration, rules, and an optional dialect tree.
+///
+/// When executing flat [`Program::rules`] directly via the engine, pass [`Program::syllable_config`]
+/// to [`derive_with_syllables`](crate::engine::derive_with_syllables) (or
+/// [`apply_rule_with_syllables`](crate::engine::apply_rule_with_syllables)); [`derive`](crate::engine::derive)
+/// and [`apply_rule`](crate::engine::apply_rule) always use [`SyllableConfig::default`]. Staged
+/// programs carry `syllable_config` automatically inside [`Program::dialect_tree`].
 #[derive(Debug, Clone, Default)]
 pub struct Program {
     /// Segment inventory populated from `segment` declarations (empty if none are present).
@@ -57,7 +63,8 @@ impl Eq for Program {}
 
 impl Program {
     /// Validates that every literal segment symbol referenced in `class` declarations,
-    /// target/context patterns, and literal replacements exists in `inventory`.
+    /// `syllable { onset: ... }` templates, target/context patterns, and literal replacements
+    /// exists in `inventory`.
     ///
     /// Only the symbols recorded while parsing are checked: rules added to or changed in this
     /// [`Program`] afterwards are not revalidated.
@@ -639,7 +646,16 @@ impl Parser {
 
     fn parse_segment_decl(&mut self) -> Result<(), DslError> {
         let kw_span = self.advance().span;
-        let (symbol, _) = self.expect_ident("segment symbol")?;
+        let (symbol, symbol_span) = self.expect_ident("segment symbol")?;
+        if symbol == "." {
+            return Err(DslError::new(
+                DslErrorKind::UnexpectedToken {
+                    expected: "segment symbol ('.' is reserved for syllable boundaries)".to_owned(),
+                    found: "'.'".to_owned(),
+                },
+                symbol_span,
+            ));
+        }
         self.expect_token(&TokenKind::Equals, "'='")?;
         let (entries, block_span) = self.parse_feature_entries(true)?;
         self.expect_line_end()?;
@@ -736,6 +752,16 @@ impl Parser {
     fn parse_class_decl(&mut self) -> Result<(), DslError> {
         self.advance();
         let (name, name_span) = self.expect_ident("natural class name")?;
+        if name == "." {
+            return Err(DslError::new(
+                DslErrorKind::UnexpectedToken {
+                    expected: "natural class name ('.' is reserved for syllable boundaries)"
+                        .to_owned(),
+                    found: "'.'".to_owned(),
+                },
+                name_span,
+            ));
+        }
         if self.classes.contains_key(&name) {
             return Err(DslError::new(DslErrorKind::DuplicateClass(name), name_span));
         }
@@ -1001,6 +1027,16 @@ impl Parser {
                         }
                         (EntryKey::Feature(FeatureField::Long), FeatureValue::Bool(v)) => {
                             fp.long = Some(v);
+                        }
+                        (_, FeatureValue::Var { name, .. }) => {
+                            return Err(DslError::new(
+                                DslErrorKind::UnexpectedToken {
+                                    expected: "intrinsic phonological feature in syllable onset"
+                                        .to_owned(),
+                                    found: format!("alpha variable {name:?}"),
+                                },
+                                entry.span,
+                            ));
                         }
                         _ => {
                             return Err(DslError::new(
@@ -1475,7 +1511,7 @@ impl Parser {
                 other => {
                     return Err(DslError::new(
                         DslErrorKind::UnexpectedToken {
-                            expected: "context element ('#', pattern, '(pattern)', or '_')"
+                            expected: "context element ('#', '.', pattern, '(pattern)', or '_')"
                                 .to_owned(),
                             found: other.to_string(),
                         },
@@ -1842,6 +1878,15 @@ impl Parser {
                         self.advance();
                         let (val, val_span) = self.expect_ident("feature variable")?;
                         let full_span = tok.span.merge(val_span);
+                        if name == "syllable" {
+                            return Err(DslError::new(
+                                DslErrorKind::InvalidFeatureValue {
+                                    field: name,
+                                    value: format!("-{val}"),
+                                },
+                                full_span,
+                            ));
+                        }
                         let Some(field) = parse_field_name(&name) else {
                             return Err(DslError::new(
                                 DslErrorKind::UnknownFeature(name),
@@ -3166,5 +3211,181 @@ mod tests {
                 ..
             }) if name == "C"
         ));
+
+        // Reserved `.` rejected in `segment` and `class` declarations.
+        assert!(matches!(
+            parse_program("segment . = [stop, glottal]"),
+            Err(DslError {
+                kind: DslErrorKind::UnexpectedToken { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_program("segment p = [stop, bilabial]\nclass . = { p }"),
+            Err(DslError {
+                kind: DslErrorKind::UnexpectedToken { .. },
+                ..
+            })
+        ));
+
+        // Additional syllable syntax/diagnostic regressions.
+        assert!(matches!(
+            parse_program("rule r:\n  a > e / _ .[+open]"),
+            Err(DslError {
+                kind: DslErrorKind::UnexpectedToken { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_program("rule r:\n  a > $1[+open]"),
+            Err(DslError {
+                kind: DslErrorKind::SyllableInReplacement,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_program(
+                "segment p = [stop, bilabial]\nclass C = { p }\nsyllable {\n  onset: C[+voiced]\n}"
+            ),
+            Err(DslError {
+                kind: DslErrorKind::UnexpectedToken { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_program("syllable {\n  onset: [stop, +stressed]\n}"),
+            Err(DslError {
+                kind: DslErrorKind::UnexpectedToken { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_program("syllable {\n  onset: [stop, αplace]\n}"),
+            Err(DslError {
+                kind: DslErrorKind::UnexpectedToken { found, .. },
+                ..
+            }) if found.contains("alpha variable")
+        ));
+        assert!(matches!(
+            parse_program("rule r:\n  [vowel, syllable=-open] > a"),
+            Err(DslError {
+                kind: DslErrorKind::InvalidFeatureValue { field, value },
+                ..
+            }) if field == "syllable" && value == "-open"
+        ));
+        assert!(matches!(
+            parse_program("rule r:\n  [vowel, syllable=-α] > a"),
+            Err(DslError {
+                kind: DslErrorKind::InvalidFeatureValue { field, value },
+                ..
+            }) if field == "syllable" && value == "-α"
+        ));
+    }
+
+    #[test]
+    fn parses_all_syllable_predicate_polarities_contextual_identifiers_and_program_eq()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Every individual syllable predicate form maps to its exact `SyllableMatch` value.
+        let predicate_cases = [
+            ("+open", SyllableMatch::new().with_open(true)),
+            ("-open", SyllableMatch::new().with_open(false)),
+            ("+closed", SyllableMatch::new().with_open(false)),
+            ("-closed", SyllableMatch::new().with_open(true)),
+            (
+                "+heavy",
+                SyllableMatch::new().with_weight(SyllableWeight::Heavy),
+            ),
+            (
+                "-heavy",
+                SyllableMatch::new().with_weight(SyllableWeight::Light),
+            ),
+            (
+                "+light",
+                SyllableMatch::new().with_weight(SyllableWeight::Light),
+            ),
+            (
+                "-light",
+                SyllableMatch::new().with_weight(SyllableWeight::Heavy),
+            ),
+            ("syllable=open", SyllableMatch::new().with_open(true)),
+            ("syllable=closed", SyllableMatch::new().with_open(false)),
+            (
+                "syllable=heavy",
+                SyllableMatch::new().with_weight(SyllableWeight::Heavy),
+            ),
+            (
+                "syllable=light",
+                SyllableMatch::new().with_weight(SyllableWeight::Light),
+            ),
+        ];
+        for (spec, expected) in predicate_cases {
+            let src = format!("rule r:\n  [{spec}] > a\n");
+            let program = parse_program(&src)?;
+            assert_eq!(
+                program.rules[0].target(),
+                &[Pattern::Constrained(
+                    ConstrainedPattern::new(PatternBase::Features(FeaturePattern::new()))
+                        .with_syllable(expected)
+                )],
+                "polarity mismatch for [{spec}]"
+            );
+        }
+
+        // Contextual `syllable` keyword remains usable as segment, class, rule, and stage name.
+        let ctx_seg_src = r#"
+            segment syllable = [vowel, low, central]
+            rule syllable:
+              syllable > syllable
+        "#;
+        let ctx_seg = parse_program(ctx_seg_src)?;
+        assert!(ctx_seg.inventory.get("syllable").is_some());
+        assert_eq!(ctx_seg.rules[0].id(), "syllable");
+
+        let ctx_stage_src = r#"
+            segment a = [vowel, low, central]
+            class syllable = { a }
+            stage syllable "Syllable Stage" {
+              rule syllable:
+                syllable > a
+            }
+        "#;
+        let ctx_stage = parse_program(ctx_stage_src)?;
+        assert!(ctx_stage.classes.contains_key("syllable"));
+        assert!(
+            ctx_stage
+                .dialect_tree
+                .as_ref()
+                .and_then(|t| t.node("syllable"))
+                .is_some()
+        );
+
+        // Single-line `syllable`, leading-pipe multiline `onset:`, `syllable` declared after
+        // `stage`, and `Program::eq` sensitivity to `syllable_config`.
+        let one_line = parse_program("segment p = [stop, bilabial]\nsyllable { onset: p }")?;
+        let default_prog = parse_program("segment p = [stop, bilabial]")?;
+        assert_ne!(one_line, default_prog);
+
+        let after_stage = parse_program(
+            "segment p = [stop, bilabial]\n\
+             segment r = [rhotic, alveolar, +voiced]\n\
+             class C = { p, r }\n\
+             stage root { rule r1: p > p }\n\
+             syllable {\n\
+               onset: p\n\
+                 | p r\n\
+               coda_weight: light\n\
+             }\n",
+        )?;
+        let tree = after_stage
+            .dialect_tree
+            .as_ref()
+            .ok_or("expected dialect tree")?;
+        assert_eq!(tree.syllable_config(), &after_stage.syllable_config);
+        assert!(!tree.syllable_config().coda_is_heavy);
+        assert_eq!(
+            tree.syllable_config().allowed_onsets.as_ref().map(Vec::len),
+            Some(2)
+        );
+        Ok(())
     }
 }

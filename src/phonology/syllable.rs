@@ -690,4 +690,90 @@ mod tests {
         assert!(OnsetSlot::Class(BTreeSet::from(["a".to_owned()])).matches(&stressed_seg));
         Ok(())
     }
+
+    #[test]
+    fn default_onset_fricative_affricate_lateral_custom_overlong_and_onset_coda_mapping()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut inv = test_inventory()?;
+        inv.insert(
+            "θ",
+            FeatureBundle::consonant(Manner::Fricative, Place::Dental, false),
+        )?;
+        inv.insert(
+            "x",
+            FeatureBundle::consonant(Manner::Fricative, Place::Velar, false),
+        )?;
+        inv.insert(
+            "ʃ",
+            FeatureBundle::consonant(Manner::Fricative, Place::Postalveolar, false),
+        )?;
+        inv.insert(
+            "h",
+            FeatureBundle::consonant(Manner::Fricative, Place::Glottal, false),
+        )?;
+        inv.insert(
+            "tʃ",
+            FeatureBundle::consonant(Manner::Affricate, Place::Postalveolar, false),
+        )?;
+
+        let cfg = SyllableConfig::default();
+
+        // Legal default 2-consonant onsets: stop + lateral/rhotic and non-sibilant oral fricative + liquid.
+        for (input, expected) in [
+            ("a p l a", "a.pla"),
+            ("a f r a", "a.fra"),
+            ("a v l a", "a.vla"),
+            ("a θ r a", "a.θra"),
+            ("a x r a", "a.xra"),
+        ] {
+            let word = Word::from_spaced(input, &inv)?;
+            assert_eq!(
+                syllabify(&word, &cfg).to_compact(&word),
+                expected,
+                "expected legal default onset for {input}"
+            );
+        }
+
+        // Illegal default 2-consonant onsets: sibilant/glottal fricative + liquid, affricate + liquid.
+        for (input, expected) in [
+            ("a s r a", "as.ra"),
+            ("a ʃ l a", "aʃ.la"),
+            ("a h r a", "ah.ra"),
+            ("a tʃ r a", "atʃ.ra"),
+        ] {
+            let word = Word::from_spaced(input, &inv)?;
+            assert_eq!(
+                syllabify(&word, &cfg).to_compact(&word),
+                expected,
+                "expected split cluster for {input}"
+            );
+        }
+
+        // Custom onset template longer than the intervocalic cluster must NOT match.
+        let three_slot = vec![
+            OnsetSlot::Literal("s".to_owned()),
+            OnsetSlot::Literal("p".to_owned()),
+            OnsetSlot::Literal("r".to_owned()),
+        ];
+        let long_only_cfg = SyllableConfig::new().with_allowed_onsets(vec![three_slot]);
+        let apra = Word::from_spaced("a p r a", &inv)?;
+        assert_eq!(syllabify(&apra, &long_only_cfg).to_compact(&apra), "apr.a");
+        let aspra = Word::from_spaced("a s p r a", &inv)?;
+        assert_eq!(
+            syllabify(&aspra, &long_only_cfg).to_compact(&aspra),
+            "a.spra"
+        );
+
+        // `syllable_of` maps onset and coda consonant indices to their containing syllable.
+        let patam = Word::from_spaced("p a t a m", &inv)?; // `pa.tam`: syl 0 open/light, syl 1 closed/heavy
+        let syls = syllabify(&patam, &cfg);
+        assert!(syls.syllable_of(0).is_some_and(Syllable::is_open)); // onset `p` of `pa`
+        assert!(syls.syllable_of(1).is_some_and(Syllable::is_open)); // nucleus `a` of `pa`
+        assert!(syls.syllable_of(2).is_some_and(Syllable::is_closed)); // onset `t` of `tam`
+        assert!(syls.syllable_of(3).is_some_and(Syllable::is_closed)); // nucleus `a` of `tam`
+        assert!(syls.syllable_of(4).is_some_and(Syllable::is_closed)); // coda `m` of `tam`
+        assert!(syls.syllable_of(4).is_some_and(Syllable::is_heavy));
+        assert_eq!(syls.syllable_of(5), None);
+        Ok(())
+    }
 }
