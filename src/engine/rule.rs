@@ -6,7 +6,8 @@ use std::fmt;
 
 use crate::phonology::{
     FeatureDomain, FeatureField, FeatureMutation, FeaturePattern, FeatureVar, FeatureVarValue,
-    LiteralStress, Segment, StressMatch, StressUpdate, VarBindings, VarPolarity,
+    LiteralStress, Segment, StressMatch, StressUpdate, Syllable, SyllableMatch, VarBindings,
+    VarPolarity,
 };
 
 use super::error::RuleError;
@@ -71,24 +72,28 @@ impl PatternBase {
     }
 }
 
-/// Segment pattern combining a [`PatternBase`] with prosodic [`StressMatch`] and alpha variables.
+/// Segment pattern combining a [`PatternBase`] with prosodic [`StressMatch`], syllable
+/// [`SyllableMatch`], and alpha variables.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConstrainedPattern {
     /// Underlying literal, feature bundle pattern, or natural class matcher.
     pub base: PatternBase,
     /// Prosodic stress predicate evaluated against `segment.stress`.
     pub stress: StressMatch,
+    /// Syllable openness and/or weight predicate evaluated against the segment's syllable.
+    pub syllable: SyllableMatch,
     /// Alpha variable constraints bound or verified against `segment`.
     pub vars: Vec<FeatureVar>,
 }
 
 impl ConstrainedPattern {
-    /// Creates a [`ConstrainedPattern`] with unconstrained stress and no alpha variables.
+    /// Creates a [`ConstrainedPattern`] with unconstrained stress/syllable and no alpha variables.
     #[must_use]
     pub const fn new(base: PatternBase) -> Self {
         Self {
             base,
             stress: StressMatch::Any,
+            syllable: SyllableMatch::new(),
             vars: Vec::new(),
         }
     }
@@ -97,6 +102,13 @@ impl ConstrainedPattern {
     #[must_use]
     pub const fn with_stress(mut self, stress: StressMatch) -> Self {
         self.stress = stress;
+        self
+    }
+
+    /// Constrains the openness and/or weight of the syllable containing the matched segment.
+    #[must_use]
+    pub const fn with_syllable(mut self, syllable: SyllableMatch) -> Self {
+        self.syllable = syllable;
         self
     }
 
@@ -132,23 +144,45 @@ pub enum Pattern {
 }
 
 impl Pattern {
-    /// Returns `true` if `segment` matches this pattern under fresh, temporary variable bindings.
+    /// Returns `true` if `segment` matches this pattern under fresh, temporary variable bindings
+    /// without a syllable context (`syllable: None`).
     #[must_use]
     pub fn matches(&self, segment: &Segment) -> bool {
-        let mut scratch = VarBindings::new();
-        self.matches_with_bindings(segment, &mut scratch)
+        self.matches_in_syllable(segment, None)
     }
 
-    /// Matches `segment` while verifying and extending `bindings` atomically.
+    /// Returns `true` if `segment` matches this pattern within `syllable` under fresh bindings.
+    #[must_use]
+    pub fn matches_in_syllable(&self, segment: &Segment, syllable: Option<&Syllable>) -> bool {
+        let mut scratch = VarBindings::new();
+        self.matches_with_bindings_in_syllable(segment, syllable, &mut scratch)
+    }
+
+    /// Matches `segment` (with `syllable: None`) while verifying and extending `bindings`
+    /// atomically.
     ///
     /// If any constraint fails, `bindings` is left unmodified.
     pub fn matches_with_bindings(&self, segment: &Segment, bindings: &mut VarBindings) -> bool {
+        self.matches_with_bindings_in_syllable(segment, None, bindings)
+    }
+
+    /// Matches `segment` within `syllable` while verifying and extending `bindings` atomically.
+    ///
+    /// If any constraint fails, `bindings` is left unmodified.
+    pub fn matches_with_bindings_in_syllable(
+        &self,
+        segment: &Segment,
+        syllable: Option<&Syllable>,
+        bindings: &mut VarBindings,
+    ) -> bool {
         match self {
             Self::Literal(symbol) => segment.symbol == *symbol,
             Self::Features(pattern) => pattern.matches(&segment.bundle),
             Self::Class(class) => class.matches(segment),
             Self::Constrained(constrained) => {
-                if !constrained.base.matches(segment) || !constrained.stress.matches(segment.stress)
+                if !constrained.base.matches(segment)
+                    || !constrained.stress.matches(segment.stress)
+                    || !constrained.syllable.matches(syllable)
                 {
                     return false;
                 }
@@ -170,10 +204,23 @@ impl Pattern {
         }
     }
 
-    /// Matches `segment` assuming all alpha variables in this pattern are already present in
-    /// `bindings` (used by the fast DP path when no unbound context variables remain).
+    /// Matches `segment` (with `syllable: None`) assuming all alpha variables in this pattern are
+    /// already present in `bindings`.
     #[must_use]
     pub fn matches_with_fixed_bindings(&self, segment: &Segment, bindings: &VarBindings) -> bool {
+        self.matches_with_fixed_bindings_in_syllable(segment, None, bindings)
+    }
+
+    /// Matches `segment` within `syllable` assuming all alpha variables in this pattern are
+    /// already present in `bindings` (used by the fast DP path when no unbound context variables
+    /// remain).
+    #[must_use]
+    pub fn matches_with_fixed_bindings_in_syllable(
+        &self,
+        segment: &Segment,
+        syllable: Option<&Syllable>,
+        bindings: &VarBindings,
+    ) -> bool {
         match self {
             Self::Literal(symbol) => segment.symbol == *symbol,
             Self::Features(pattern) => pattern.matches(&segment.bundle),
@@ -181,6 +228,7 @@ impl Pattern {
             Self::Constrained(constrained) => {
                 constrained.base.matches(segment)
                     && constrained.stress.matches(segment.stress)
+                    && constrained.syllable.matches(syllable)
                     && constrained.vars.iter().all(|var| {
                         let Some(expected) = bindings.resolve(var) else {
                             return false;
@@ -197,6 +245,15 @@ impl Pattern {
         match self {
             Self::Constrained(constrained) => &constrained.vars,
             Self::Literal(_) | Self::Features(_) | Self::Class(_) => &[],
+        }
+    }
+
+    /// Returns `true` if this pattern constrains syllable openness or weight.
+    #[must_use]
+    pub const fn uses_syllables(&self) -> bool {
+        match self {
+            Self::Constrained(constrained) => !constrained.syllable.is_any(),
+            Self::Literal(_) | Self::Features(_) | Self::Class(_) => false,
         }
     }
 }
@@ -293,6 +350,9 @@ pub enum ReplacementItem {
 pub enum ContextElement {
     /// Word boundary (`#`); only valid as the outermost element of a context.
     WordBoundary,
+    /// Syllable boundary (`.`); zero-width assertion valid anywhere and multiple times in a
+    /// context, matching any syllable boundary including word edges for non-empty syllabifications.
+    SyllableBoundary,
     /// Single segment matching `Pattern`.
     Segment(Pattern),
     /// Optional single segment (`Pattern?` / `(Pattern)`): matches zero or one segment.
@@ -304,7 +364,7 @@ pub enum ContextElement {
 impl ContextElement {
     const fn pattern(&self) -> Option<&Pattern> {
         match self {
-            Self::WordBoundary => None,
+            Self::WordBoundary | Self::SyllableBoundary => None,
             Self::Segment(pat) | Self::Optional(pat) | Self::ZeroOrMore(pat) => Some(pat),
         }
     }
@@ -515,13 +575,33 @@ impl Rule {
     pub const fn mode(&self) -> ApplicationMode {
         self.mode
     }
+
+    /// Returns `true` if this rule references syllable boundaries (`.`) or syllable openness/weight
+    /// predicates, allowing the applier to skip syllabification when `false`.
+    #[must_use]
+    pub fn uses_syllables(&self) -> bool {
+        if self.target.iter().any(Pattern::uses_syllables) {
+            return true;
+        }
+        self.environments.iter().any(|env| {
+            env.left.iter().chain(&env.right).any(|elem| match elem {
+                ContextElement::SyllableBoundary => true,
+                ContextElement::WordBoundary => false,
+                ContextElement::Segment(pat)
+                | ContextElement::Optional(pat)
+                | ContextElement::ZeroOrMore(pat) => pat.uses_syllables(),
+            })
+        })
+    }
 }
 
 fn env_is_anchored(env: &Environment) -> bool {
     env.left.iter().chain(&env.right).any(|elem| {
         matches!(
             elem,
-            ContextElement::WordBoundary | ContextElement::Segment(_)
+            ContextElement::WordBoundary
+                | ContextElement::SyllableBoundary
+                | ContextElement::Segment(_)
         )
     })
 }
@@ -706,6 +786,7 @@ fn validate_bound_variables(
                 .filter_map(|elem| match elem {
                     ContextElement::Segment(pat) => Some(pat.vars()),
                     ContextElement::WordBoundary
+                    | ContextElement::SyllableBoundary
                     | ContextElement::Optional(_)
                     | ContextElement::ZeroOrMore(_) => None,
                 })
@@ -1222,6 +1303,70 @@ mod tests {
                 max: MAX_RULE_VARIABLES,
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn syllable_boundary_anchors_insertions_and_tracks_uses_syllables() -> Result<(), RuleError> {
+        use crate::phonology::{
+            Backness, FeatureBundle, Height, Segment, Stress, SyllableConfig, SyllableWeight, Word,
+            syllabify,
+        };
+
+        let plain = Rule::new(
+            "R_PLAIN",
+            "a > e",
+            vec![Pattern::Literal("a".to_owned())],
+            vec![ReplacementItem::Literal("e".to_owned())],
+            vec![],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        assert!(!plain.uses_syllables());
+
+        // SyllableBoundary anchors an empty-target insertion and may appear multiple times.
+        let epenthesis = Rule::new(
+            "R_SYL_EP",
+            "Insert glottal stop at syllable boundary",
+            vec![],
+            vec![ReplacementItem::Literal("ʔ".to_owned())],
+            vec![ContextElement::SyllableBoundary],
+            vec![ContextElement::SyllableBoundary],
+            ApplicationMode::Simultaneous,
+        )?;
+        assert!(epenthesis.uses_syllables());
+
+        // `SyllableMatch` on target marks `uses_syllables` and rejects `syllable: None`.
+        let open_vowel_pat = Pattern::Constrained(
+            ConstrainedPattern::new(PatternBase::Features(
+                FeaturePattern::new().with_manner(crate::phonology::Manner::Vowel),
+            ))
+            .with_syllable(
+                SyllableMatch::new()
+                    .with_open(true)
+                    .with_weight(SyllableWeight::Light),
+            ),
+        );
+        let open_rule = Rule::new(
+            "R_OPEN_V",
+            "Open light vowel",
+            vec![open_vowel_pat.clone()],
+            vec![ReplacementItem::Literal("e".to_owned())],
+            vec![],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        assert!(open_rule.uses_syllables());
+
+        let seg_a = Segment::new(
+            "a",
+            FeatureBundle::vowel(Height::Low, Backness::Central, false),
+            Stress::Unstressed,
+        );
+        assert!(!open_vowel_pat.matches(&seg_a));
+        let word = Word::new(vec![seg_a.clone()]);
+        let syl = syllabify(&word, &SyllableConfig::default());
+        assert!(open_vowel_pat.matches_in_syllable(&seg_a, syl.syllable_of(0)));
         Ok(())
     }
 }

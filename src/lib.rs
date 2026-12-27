@@ -23,11 +23,13 @@ pub use engine::{
     ApplicationMode, ConstrainedPattern, ContextElement, DerivationStep, DerivationTrace,
     DialectError, DialectNode, DialectTrace, DialectTree, EngineError, Environment,
     MAX_CONTEXT_STATES, MAX_RULE_VARIABLES, NaturalClass, Pattern, PatternBase, ReplacementItem,
-    Rule, RuleError, SegmentMutation, StageTrace, TreeDerivation, apply_rule, derive,
+    Rule, RuleError, SegmentMutation, StageTrace, TreeDerivation, apply_rule,
+    apply_rule_with_syllables, derive, derive_with_syllables,
 };
 pub use phonology::{
     Backness, FeatureBundle, FeatureDomain, FeatureField, FeatureMutation, FeaturePattern,
     FeatureVar, FeatureVarValue, FieldMatch, FieldUpdate, Height, Inventory, InventoryError,
-    LiteralStress, Manner, Place, Segment, Stress, StressMatch, StressUpdate, VarBindings,
-    VarPolarity, Word,
+    LiteralStress, Manner, OnsetSlot, Place, Segment, Stress, StressMatch, StressUpdate, Syllable,
+    SyllableConfig, SyllableMatch, SyllableWeight, VarBindings, VarPolarity, Word, WordSyllables,
+    sonority_rank, syllabify,
 };

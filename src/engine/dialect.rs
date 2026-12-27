@@ -2,9 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::phonology::{Inventory, Word};
+use crate::phonology::{Inventory, SyllableConfig, Word};
 
-use super::applier::derive;
+use super::applier::derive_with_syllables;
 use super::error::{DialectError, EngineError};
 use super::rule::Rule;
 use super::trace::DerivationTrace;
@@ -194,10 +194,12 @@ pub struct DialectTree {
     root_id: String,
     nodes: BTreeMap<String, DialectNode>,
     children: BTreeMap<String, Vec<String>>,
+    syllable_config: SyllableConfig,
 }
 
 impl DialectTree {
-    /// Validates and constructs a rooted [`DialectTree`] from `nodes`.
+    /// Validates and constructs a rooted [`DialectTree`] from `nodes` using the default
+    /// [`SyllableConfig`].
     ///
     /// # Errors
     ///
@@ -210,6 +212,19 @@ impl DialectTree {
     /// - [`DialectError::MultipleRoots`] if more than one node has `parent: None`.
     /// - [`DialectError::CycleDetected`] if parent links form a cycle unreachable from the root.
     pub fn new(nodes: Vec<DialectNode>) -> Result<Self, DialectError> {
+        Self::with_syllable_config(nodes, SyllableConfig::default())
+    }
+
+    /// Validates and constructs a rooted [`DialectTree`] from `nodes` with an explicit
+    /// [`SyllableConfig`] shared across all stages.
+    ///
+    /// # Errors
+    ///
+    /// Same structural validation errors as [`DialectTree::new`].
+    pub fn with_syllable_config(
+        nodes: Vec<DialectNode>,
+        syllable_config: SyllableConfig,
+    ) -> Result<Self, DialectError> {
         if nodes.is_empty() {
             return Err(DialectError::EmptyTree);
         }
@@ -288,7 +303,14 @@ impl DialectTree {
             root_id,
             nodes: by_id,
             children,
+            syllable_config,
         })
+    }
+
+    /// Returns the [`SyllableConfig`] shared by all stages of this tree.
+    #[must_use]
+    pub const fn syllable_config(&self) -> &SyllableConfig {
+        &self.syllable_config
     }
 
     /// Returns the root stage identifier.
@@ -363,8 +385,9 @@ impl DialectTree {
             let Some(node) = self.nodes.get(stage_id) else {
                 return Err(EngineError::UnknownStage(stage_id.to_owned()));
             };
-            let trace = derive(&current, &node.rules, inventory)
-                .map_err(|err| stage_failed(stage_id, err))?;
+            let trace =
+                derive_with_syllables(&current, &node.rules, inventory, &self.syllable_config)
+                    .map_err(|err| stage_failed(stage_id, err))?;
             current = trace.final_word().clone();
             stages.push(StageTrace {
                 stage_id: node.id.clone(),
@@ -487,7 +510,7 @@ impl DialectTree {
         let start_id = start_node.id.clone();
 
         let start_trace = if apply_start_rules {
-            derive(initial, &start_node.rules, inventory)
+            derive_with_syllables(initial, &start_node.rules, inventory, &self.syllable_config)
                 .map_err(|err| stage_failed(&start_id, err))?
         } else {
             DerivationTrace::new(initial.clone(), Vec::new(), initial.clone())
@@ -518,8 +541,9 @@ impl DialectTree {
             let Some(node) = self.nodes.get(&stage_id) else {
                 return Err(EngineError::UnknownStage(stage_id));
             };
-            let trace = derive(&stage_input, &node.rules, inventory)
-                .map_err(|err| stage_failed(&stage_id, err))?;
+            let trace =
+                derive_with_syllables(&stage_input, &node.rules, inventory, &self.syllable_config)
+                    .map_err(|err| stage_failed(&stage_id, err))?;
             let stage_output = trace.final_word().clone();
             path.push(stage_id.clone());
 
@@ -1110,6 +1134,101 @@ mod tests {
                 .map(Word::to_spaced)
                 .as_deref(),
             Some("s aː")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dialect_tree_propagates_custom_syllable_config_across_all_derivation_methods()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::phonology::{FeaturePattern, OnsetSlot};
+
+        let mut inv = Inventory::new();
+        inv.insert(
+            "a",
+            FeatureBundle::vowel(Height::Low, Backness::Central, false),
+        )?;
+        inv.insert(
+            "e",
+            FeatureBundle::vowel(Height::MidHigh, Backness::Front, false),
+        )?;
+        inv.insert(
+            "p",
+            FeatureBundle::consonant(Manner::Stop, Place::Bilabial, false),
+        )?;
+        inv.insert(
+            "r",
+            FeatureBundle::consonant(Manner::Rhotic, Place::Alveolar, true),
+        )?;
+        // Rule: `a > e` in open syllable (`_ .`).
+        // On `a p r a`:
+        // - default SyllableConfig (`p r` is stop+liquid onset -> `a.pra`): `a` raises -> `e p r e`.
+        // - strict CV SyllableConfig (only single consonant onset -> `ap.ra`): first `a` is closed,
+        //   only final `a` raises -> `a p r e`.
+        let open_a_raise = Rule::new(
+            "open_a_raise",
+            "Raise /a/ in open syllable",
+            vec![Pattern::Literal("a".to_owned())],
+            vec![ReplacementItem::Literal("e".to_owned())],
+            vec![],
+            vec![ContextElement::SyllableBoundary],
+            ApplicationMode::Simultaneous,
+        )?;
+        let nodes = vec![
+            DialectNode::new("proto", "Proto", None, vec![]),
+            DialectNode::new(
+                "daughter",
+                "Daughter",
+                Some("proto".to_owned()),
+                vec![open_a_raise],
+            ),
+        ];
+
+        let default_tree = DialectTree::new(nodes.clone())?;
+        let cv_cfg = SyllableConfig::new().with_allowed_onsets(vec![vec![OnsetSlot::Features(
+            FeaturePattern::new().with_syllabic(false),
+        )]]);
+        let cv_tree = DialectTree::with_syllable_config(nodes, cv_cfg.clone())?;
+        assert_eq!(cv_tree.syllable_config(), &cv_cfg);
+
+        let word = Word::from_spaced("a p r a", &inv)?;
+        assert_eq!(
+            default_tree
+                .derive_stage(&word, "daughter", &inv)?
+                .final_word()
+                .to_spaced(),
+            "e p r e"
+        );
+        assert_eq!(
+            cv_tree
+                .derive_stage(&word, "daughter", &inv)?
+                .final_word()
+                .to_spaced(),
+            "a p r e"
+        );
+        assert_eq!(
+            cv_tree
+                .derive_tree(&word, &inv)?
+                .word_at("daughter")
+                .map(Word::to_spaced)
+                .as_deref(),
+            Some("a p r e")
+        );
+        assert_eq!(
+            cv_tree
+                .derive_from_stage(&word, "proto", &inv)?
+                .word_at("daughter")
+                .map(Word::to_spaced)
+                .as_deref(),
+            Some("a p r e")
+        );
+        assert_eq!(
+            cv_tree
+                .derive_stages(&word, None, &["daughter"], &inv)?
+                .word_at("daughter")
+                .map(Word::to_spaced)
+                .as_deref(),
+            Some("a p r e")
         );
         Ok(())
     }
