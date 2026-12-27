@@ -10,7 +10,7 @@ use crate::engine::{
 use crate::phonology::{
     Backness, FeatureBundle, FeatureField, FeatureMutation, FeaturePattern, FeatureVar, FieldMatch,
     FieldUpdate, Height, Inventory, LiteralStress, Manner, Place, Stress, StressMatch,
-    StressUpdate, VarPolarity,
+    StressUpdate, SyllableMatch, VarPolarity,
 };
 
 use super::error::{DslError, DslErrorKind, Span};
@@ -1165,7 +1165,12 @@ impl Parser {
                             PatternBase::Features(f) => Pattern::Features(f),
                         }
                     } else {
-                        Pattern::Constrained(ConstrainedPattern { base, stress, vars })
+                        Pattern::Constrained(ConstrainedPattern {
+                            base,
+                            stress,
+                            syllable: SyllableMatch::new(),
+                            vars,
+                        })
                     };
                     Ok((pat, tok.span.merge(bracket_span)))
                 } else {
@@ -1561,6 +1566,7 @@ fn entries_to_pattern(entries: Vec<FeatureEntry>) -> Pattern {
         Pattern::Constrained(ConstrainedPattern {
             base: PatternBase::Features(fp),
             stress,
+            syllable: SyllableMatch::new(),
             vars,
         })
     }

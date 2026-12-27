@@ -130,7 +130,8 @@ cargo run -- reconstruct examples/latin_to_romance.phon --no-rules vˈiə vˈita
 │       ├── inventory.rs
 │       ├── mod.rs
 │       ├── pattern.rs
-│       └── segment.rs
+│       ├── segment.rs
+│       └── syllable.rs
 └── tests/
     ├── cli.rs
     ├── comparative.rs

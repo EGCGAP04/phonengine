@@ -4,8 +4,10 @@
 
 use std::collections::BTreeMap;
 
+use crate::phonology::syllable::syllabify_segments;
 use crate::phonology::{
-    FeatureVarValue, Inventory, LiteralStress, Segment, Stress, VarBindings, Word,
+    FeatureVarValue, Inventory, LiteralStress, Segment, Stress, Syllable, SyllableConfig,
+    VarBindings, Word, WordSyllables,
 };
 
 use super::error::{EngineError, RuleError};
@@ -21,18 +23,21 @@ use super::trace::{DerivationStep, DerivationTrace};
 /// [`EngineError::ContextStateLimitExceeded`].
 pub const MAX_CONTEXT_STATES: usize = 4_096;
 
-/// Applies a single phonological `rule` to `word` using `inventory` without mutating inputs.
+/// Applies a single phonological `rule` to `word` using `inventory` and the default
+/// [`SyllableConfig`] without mutating inputs.
 ///
 /// Supports [`ApplicationMode::Simultaneous`], [`ApplicationMode::LeftToRight`], and
-/// [`ApplicationMode::RightToLeft`], multiple disjunctive [`Environment`] branches, local and
-/// [`ContextElement::Optional`] / [`ContextElement::ZeroOrMore`] contexts, prosodic
-/// [`StressUpdate`](crate::phonology::StressUpdate)s, and alpha-variable assimilation. A [`ReplacementItem::Mutate`] applies its
-/// [`StressUpdate`](crate::phonology::StressUpdate) (defaulting to `Keep`) on top of its source segment's stress, a
-/// [`ReplacementItem::LiteralWithStress`] applies its explicit [`LiteralStress`], and a
-/// [`ReplacementItem::Literal`] (or `LiteralStress::Inherit`) inherits the matched segment's stress
-/// at the same output position unless a `Mutate` copies that `source_index` or a sibling item in
-/// the same replacement explicitly assigns stress via [`LiteralStress::Set`]
-/// (`Primary` / `Secondary`) or [`LiteralStress::Var`].
+/// [`ApplicationMode::RightToLeft`], multiple disjunctive [`Environment`] branches, local,
+/// [`ContextElement::SyllableBoundary`] (`.`), [`ContextElement::Optional`], and
+/// [`ContextElement::ZeroOrMore`] contexts, prosodic
+/// [`StressUpdate`](crate::phonology::StressUpdate)s, syllable openness/weight predicates, and
+/// alpha-variable assimilation. A [`ReplacementItem::Mutate`] applies its
+/// [`StressUpdate`](crate::phonology::StressUpdate) (defaulting to `Keep`) on top of its source
+/// segment's stress, a [`ReplacementItem::LiteralWithStress`] applies its explicit
+/// [`LiteralStress`], and a [`ReplacementItem::Literal`] (or `LiteralStress::Inherit`) inherits
+/// the matched segment's stress at the same output position unless a `Mutate` copies that
+/// `source_index` or a sibling item in the same replacement explicitly assigns stress via
+/// [`LiteralStress::Set`] (`Primary` / `Secondary`) or [`LiteralStress::Var`].
 ///
 /// # Errors
 ///
@@ -46,14 +51,34 @@ pub const MAX_CONTEXT_STATES: usize = 4_096;
 ///
 /// Rule-level errors carry the identifier of `rule`.
 pub fn apply_rule(word: &Word, rule: &Rule, inventory: &Inventory) -> Result<Word, EngineError> {
+    apply_rule_with_syllables(word, rule, inventory, &SyllableConfig::default())
+}
+
+/// Applies a single phonological `rule` to `word` using `inventory` and an explicit
+/// [`SyllableConfig`] without mutating inputs.
+///
+/// When [`Rule::uses_syllables`] is `false`, syllabification is skipped entirely. When `true`,
+/// syllables are computed once for [`ApplicationMode::Simultaneous`] and recomputed after every
+/// rewrite in [`ApplicationMode::LeftToRight`] and [`ApplicationMode::RightToLeft`].
+///
+/// # Errors
+///
+/// Same error conditions as [`apply_rule`].
+pub fn apply_rule_with_syllables(
+    word: &Word,
+    rule: &Rule,
+    inventory: &Inventory,
+    syllable_config: &SyllableConfig,
+) -> Result<Word, EngineError> {
     match rule.mode() {
-        ApplicationMode::Simultaneous => apply_simultaneous(word, rule, inventory),
-        ApplicationMode::LeftToRight => apply_left_to_right(word, rule, inventory),
-        ApplicationMode::RightToLeft => apply_right_to_left(word, rule, inventory),
+        ApplicationMode::Simultaneous => apply_simultaneous(word, rule, inventory, syllable_config),
+        ApplicationMode::LeftToRight => apply_left_to_right(word, rule, inventory, syllable_config),
+        ApplicationMode::RightToLeft => apply_right_to_left(word, rule, inventory, syllable_config),
     }
 }
 
-/// Applies an ordered sequence of `rules` to `initial`, returning an immutable [`DerivationTrace`].
+/// Applies an ordered sequence of `rules` to `initial` using the default [`SyllableConfig`],
+/// returning an immutable [`DerivationTrace`].
 ///
 /// Vacuous matches where `word_after == word_before` are omitted from [`DerivationTrace::steps`].
 ///
@@ -65,11 +90,28 @@ pub fn derive(
     rules: &[Rule],
     inventory: &Inventory,
 ) -> Result<DerivationTrace, EngineError> {
+    derive_with_syllables(initial, rules, inventory, &SyllableConfig::default())
+}
+
+/// Applies an ordered sequence of `rules` to `initial` using an explicit [`SyllableConfig`],
+/// returning an immutable [`DerivationTrace`].
+///
+/// Vacuous matches where `word_after == word_before` are omitted from [`DerivationTrace::steps`].
+///
+/// # Errors
+///
+/// Propagates any [`EngineError`] produced while evaluating a rule.
+pub fn derive_with_syllables(
+    initial: &Word,
+    rules: &[Rule],
+    inventory: &Inventory,
+    syllable_config: &SyllableConfig,
+) -> Result<DerivationTrace, EngineError> {
     let mut current = initial.clone();
     let mut steps = Vec::new();
 
     for rule in rules {
-        let next = apply_rule(&current, rule, inventory)?;
+        let next = apply_rule_with_syllables(&current, rule, inventory, syllable_config)?;
         if next != current {
             steps.push(DerivationStep::new(
                 rule.id(),
@@ -84,20 +126,53 @@ pub fn derive(
     Ok(DerivationTrace::new(initial.clone(), steps, current))
 }
 
+struct EvalContext<'a> {
+    rule_id: &'a str,
+    snapshot: &'a [Segment],
+    syllables: Option<&'a WordSyllables>,
+}
+
+impl<'a> EvalContext<'a> {
+    const fn new(
+        rule_id: &'a str,
+        snapshot: &'a [Segment],
+        syllables: Option<&'a WordSyllables>,
+    ) -> Self {
+        Self {
+            rule_id,
+            snapshot,
+            syllables,
+        }
+    }
+
+    fn syllable_of(&self, seg_idx: usize) -> Option<&Syllable> {
+        self.syllables.and_then(|syls| syls.syllable_of(seg_idx))
+    }
+
+    fn is_boundary(&self, gap_idx: usize) -> bool {
+        self.syllables.is_some_and(|syls| syls.is_boundary(gap_idx))
+    }
+}
+
 fn apply_simultaneous(
     word: &Word,
     rule: &Rule,
     inventory: &Inventory,
+    syllable_config: &SyllableConfig,
 ) -> Result<Word, EngineError> {
     let snapshot = word.segments();
     let target = rule.target();
+    let syllables = rule
+        .uses_syllables()
+        .then(|| syllabify_segments(snapshot, syllable_config));
+    let ctx = EvalContext::new(rule.id(), snapshot, syllables.as_ref());
     let mut output = Vec::with_capacity(snapshot.len());
 
     if target.is_empty() {
         let initial = VarBindings::new();
         for pos in 0..=snapshot.len() {
             if let Some(bindings) =
-                match_environments(rule.id(), snapshot, pos, pos, rule.environments(), &initial)?
+                match_environments(&ctx, pos, pos, rule.environments(), &initial)?
             {
                 append_replacement(&mut output, rule, &[], &bindings, inventory)?;
             }
@@ -112,15 +187,9 @@ fn apply_simultaneous(
     while pos < snapshot.len() {
         let end = pos + target.len();
         if end <= snapshot.len()
-            && let Some(target_bindings) = match_target(&snapshot[pos..end], target)
-            && let Some(bindings) = match_environments(
-                rule.id(),
-                snapshot,
-                pos,
-                end,
-                rule.environments(),
-                &target_bindings,
-            )?
+            && let Some(target_bindings) = match_target(&ctx, pos, target)
+            && let Some(bindings) =
+                match_environments(&ctx, pos, end, rule.environments(), &target_bindings)?
         {
             let matched = &snapshot[pos..end];
             append_replacement(&mut output, rule, matched, &bindings, inventory)?;
@@ -138,23 +207,32 @@ fn apply_left_to_right(
     word: &Word,
     rule: &Rule,
     inventory: &Inventory,
+    syllable_config: &SyllableConfig,
 ) -> Result<Word, EngineError> {
     let mut current = word.segments().to_vec();
     let target = rule.target();
+    let uses_syllables = rule.uses_syllables();
+    let mut syllables = uses_syllables.then(|| syllabify_segments(&current, syllable_config));
 
     if target.is_empty() {
         let initial = VarBindings::new();
         let mut pos = 0;
         loop {
-            let inserted_len = if let Some(bindings) =
-                match_environments(rule.id(), &current, pos, pos, rule.environments(), &initial)?
-            {
-                let repl = build_replacement(rule, &[], &bindings, inventory)?;
-                let len = repl.len();
-                current.splice(pos..pos, repl);
-                len
-            } else {
-                0
+            let inserted_len = {
+                let ctx = EvalContext::new(rule.id(), &current, syllables.as_ref());
+                if let Some(bindings) =
+                    match_environments(&ctx, pos, pos, rule.environments(), &initial)?
+                {
+                    let repl = build_replacement(rule, &[], &bindings, inventory)?;
+                    let len = repl.len();
+                    current.splice(pos..pos, repl);
+                    if uses_syllables && len > 0 {
+                        syllables = Some(syllabify_segments(&current, syllable_config));
+                    }
+                    len
+                } else {
+                    0
+                }
             };
             if pos + inserted_len == current.len() {
                 break;
@@ -167,19 +245,21 @@ fn apply_left_to_right(
     let mut pos = 0;
     while pos + target.len() <= current.len() {
         let end = pos + target.len();
-        if let Some(target_bindings) = match_target(&current[pos..end], target)
-            && let Some(bindings) = match_environments(
-                rule.id(),
-                &current,
-                pos,
-                end,
-                rule.environments(),
-                &target_bindings,
-            )?
-        {
+        let matched_bindings = {
+            let ctx = EvalContext::new(rule.id(), &current, syllables.as_ref());
+            if let Some(target_bindings) = match_target(&ctx, pos, target) {
+                match_environments(&ctx, pos, end, rule.environments(), &target_bindings)?
+            } else {
+                None
+            }
+        };
+        if let Some(bindings) = matched_bindings {
             let repl = build_replacement(rule, &current[pos..end], &bindings, inventory)?;
             let repl_len = repl.len();
             current.splice(pos..end, repl);
+            if uses_syllables {
+                syllables = Some(syllabify_segments(&current, syllable_config));
+            }
             pos += repl_len;
         } else {
             pos += 1;
@@ -193,19 +273,28 @@ fn apply_right_to_left(
     word: &Word,
     rule: &Rule,
     inventory: &Inventory,
+    syllable_config: &SyllableConfig,
 ) -> Result<Word, EngineError> {
     let mut current = word.segments().to_vec();
     let target = rule.target();
+    let uses_syllables = rule.uses_syllables();
+    let mut syllables = uses_syllables.then(|| syllabify_segments(&current, syllable_config));
 
     if target.is_empty() {
         let initial = VarBindings::new();
         let mut pos = current.len();
         loop {
-            if let Some(bindings) =
-                match_environments(rule.id(), &current, pos, pos, rule.environments(), &initial)?
-            {
+            let matched_bindings = {
+                let ctx = EvalContext::new(rule.id(), &current, syllables.as_ref());
+                match_environments(&ctx, pos, pos, rule.environments(), &initial)?
+            };
+            if let Some(bindings) = matched_bindings {
                 let repl = build_replacement(rule, &[], &bindings, inventory)?;
+                let len = repl.len();
                 current.splice(pos..pos, repl);
+                if uses_syllables && len > 0 {
+                    syllables = Some(syllabify_segments(&current, syllable_config));
+                }
             }
             if pos == 0 {
                 break;
@@ -218,18 +307,20 @@ fn apply_right_to_left(
     let mut end = current.len();
     while end >= target.len() {
         let start = end - target.len();
-        if let Some(target_bindings) = match_target(&current[start..end], target)
-            && let Some(bindings) = match_environments(
-                rule.id(),
-                &current,
-                start,
-                end,
-                rule.environments(),
-                &target_bindings,
-            )?
-        {
+        let matched_bindings = {
+            let ctx = EvalContext::new(rule.id(), &current, syllables.as_ref());
+            if let Some(target_bindings) = match_target(&ctx, start, target) {
+                match_environments(&ctx, start, end, rule.environments(), &target_bindings)?
+            } else {
+                None
+            }
+        };
+        if let Some(bindings) = matched_bindings {
             let repl = build_replacement(rule, &current[start..end], &bindings, inventory)?;
             current.splice(start..end, repl);
+            if uses_syllables {
+                syllables = Some(syllabify_segments(&current, syllable_config));
+            }
             end = start;
         } else {
             end -= 1;
@@ -239,13 +330,19 @@ fn apply_right_to_left(
     Ok(Word::new(current))
 }
 
-fn match_target(slice: &[Segment], target: &[Pattern]) -> Option<VarBindings> {
-    if slice.len() != target.len() {
+fn match_target(ctx: &EvalContext<'_>, start: usize, target: &[Pattern]) -> Option<VarBindings> {
+    let end = start + target.len();
+    if end > ctx.snapshot.len() {
         return None;
     }
     let mut bindings = VarBindings::new();
-    for (seg, pat) in slice.iter().zip(target.iter()) {
-        if !pat.matches_with_bindings(seg, &mut bindings) {
+    for (offset, pat) in target.iter().enumerate() {
+        let idx = start + offset;
+        if !pat.matches_with_bindings_in_syllable(
+            &ctx.snapshot[idx],
+            ctx.syllable_of(idx),
+            &mut bindings,
+        ) {
             return None;
         }
     }
@@ -253,8 +350,7 @@ fn match_target(slice: &[Segment], target: &[Pattern]) -> Option<VarBindings> {
 }
 
 fn match_environments(
-    rule_id: &str,
-    snapshot: &[Segment],
+    ctx: &EvalContext<'_>,
     start: usize,
     end: usize,
     environments: &[Environment],
@@ -265,23 +361,12 @@ fn match_environments(
     }
     let mut used_states = 0_usize;
     for env in environments {
-        let left_candidates = match_left_context(
-            rule_id,
-            snapshot,
-            start,
-            &env.left,
-            initial_bindings,
-            &mut used_states,
-        )?;
+        let left_candidates =
+            match_left_context(ctx, start, &env.left, initial_bindings, &mut used_states)?;
         for left_bindings in left_candidates {
-            if let Some(final_bindings) = match_right_context(
-                rule_id,
-                snapshot,
-                end,
-                &env.right,
-                &left_bindings,
-                &mut used_states,
-            )? {
+            if let Some(final_bindings) =
+                match_right_context(ctx, end, &env.right, &left_bindings, &mut used_states)?
+            {
                 return Ok(Some(final_bindings));
             }
         }
@@ -292,7 +377,7 @@ fn match_environments(
 fn context_has_unbound_vars(context: &[ContextElement], bindings: &VarBindings) -> bool {
     context.iter().any(|elem| {
         let vars = match elem {
-            ContextElement::WordBoundary => &[],
+            ContextElement::WordBoundary | ContextElement::SyllableBoundary => &[],
             ContextElement::Segment(pat)
             | ContextElement::Optional(pat)
             | ContextElement::ZeroOrMore(pat) => pat.vars(),
@@ -302,12 +387,12 @@ fn context_has_unbound_vars(context: &[ContextElement], bindings: &VarBindings) 
 }
 
 fn match_left_fast(
-    snapshot: &[Segment],
+    ctx: &EvalContext<'_>,
     start: usize,
     left: &[ContextElement],
     bindings: &VarBindings,
 ) -> bool {
-    let n = snapshot.len();
+    let n = ctx.snapshot.len();
     let mut reachable = vec![false; n + 1];
     reachable[start] = true;
     let mut boundary_reached = false;
@@ -324,12 +409,28 @@ fn match_left_fast(
                 reachable.fill(false);
                 boundary_reached = true;
             }
+            ContextElement::SyllableBoundary => {
+                let mut any = false;
+                for (idx, flag) in reachable.iter_mut().enumerate() {
+                    if *flag && !ctx.is_boundary(idx) {
+                        *flag = false;
+                    }
+                    any |= *flag;
+                }
+                if !any {
+                    return false;
+                }
+            }
             ContextElement::Segment(pat) => {
                 let mut next = vec![false; n + 1];
                 let mut any = false;
                 for idx in 1..=n {
                     if reachable[idx]
-                        && pat.matches_with_fixed_bindings(&snapshot[idx - 1], bindings)
+                        && pat.matches_with_fixed_bindings_in_syllable(
+                            &ctx.snapshot[idx - 1],
+                            ctx.syllable_of(idx - 1),
+                            bindings,
+                        )
                     {
                         next[idx - 1] = true;
                         any = true;
@@ -344,7 +445,11 @@ fn match_left_fast(
                 let mut next = reachable.clone();
                 for idx in 1..=n {
                     if reachable[idx]
-                        && pat.matches_with_fixed_bindings(&snapshot[idx - 1], bindings)
+                        && pat.matches_with_fixed_bindings_in_syllable(
+                            &ctx.snapshot[idx - 1],
+                            ctx.syllable_of(idx - 1),
+                            bindings,
+                        )
                     {
                         next[idx - 1] = true;
                     }
@@ -354,7 +459,11 @@ fn match_left_fast(
             ContextElement::ZeroOrMore(pat) => {
                 for idx in (1..=n).rev() {
                     if reachable[idx]
-                        && pat.matches_with_fixed_bindings(&snapshot[idx - 1], bindings)
+                        && pat.matches_with_fixed_bindings_in_syllable(
+                            &ctx.snapshot[idx - 1],
+                            ctx.syllable_of(idx - 1),
+                            bindings,
+                        )
                     {
                         reachable[idx - 1] = true;
                     }
@@ -367,12 +476,12 @@ fn match_left_fast(
 }
 
 fn match_right_fast(
-    snapshot: &[Segment],
+    ctx: &EvalContext<'_>,
     end: usize,
     right: &[ContextElement],
     bindings: &VarBindings,
 ) -> bool {
-    let n = snapshot.len();
+    let n = ctx.snapshot.len();
     let mut reachable = vec![false; n + 1];
     reachable[end] = true;
     let mut boundary_reached = false;
@@ -389,11 +498,29 @@ fn match_right_fast(
                 reachable.fill(false);
                 boundary_reached = true;
             }
+            ContextElement::SyllableBoundary => {
+                let mut any = false;
+                for (idx, flag) in reachable.iter_mut().enumerate() {
+                    if *flag && !ctx.is_boundary(idx) {
+                        *flag = false;
+                    }
+                    any |= *flag;
+                }
+                if !any {
+                    return false;
+                }
+            }
             ContextElement::Segment(pat) => {
                 let mut next = vec![false; n + 1];
                 let mut any = false;
                 for idx in 0..n {
-                    if reachable[idx] && pat.matches_with_fixed_bindings(&snapshot[idx], bindings) {
+                    if reachable[idx]
+                        && pat.matches_with_fixed_bindings_in_syllable(
+                            &ctx.snapshot[idx],
+                            ctx.syllable_of(idx),
+                            bindings,
+                        )
+                    {
                         next[idx + 1] = true;
                         any = true;
                     }
@@ -406,7 +533,13 @@ fn match_right_fast(
             ContextElement::Optional(pat) => {
                 let mut next = reachable.clone();
                 for idx in 0..n {
-                    if reachable[idx] && pat.matches_with_fixed_bindings(&snapshot[idx], bindings) {
+                    if reachable[idx]
+                        && pat.matches_with_fixed_bindings_in_syllable(
+                            &ctx.snapshot[idx],
+                            ctx.syllable_of(idx),
+                            bindings,
+                        )
+                    {
                         next[idx + 1] = true;
                     }
                 }
@@ -414,7 +547,13 @@ fn match_right_fast(
             }
             ContextElement::ZeroOrMore(pat) => {
                 for idx in 0..n {
-                    if reachable[idx] && pat.matches_with_fixed_bindings(&snapshot[idx], bindings) {
+                    if reachable[idx]
+                        && pat.matches_with_fixed_bindings_in_syllable(
+                            &ctx.snapshot[idx],
+                            ctx.syllable_of(idx),
+                            bindings,
+                        )
+                    {
                         reachable[idx + 1] = true;
                     }
                 }
@@ -461,18 +600,20 @@ fn insert_dp_state(
 }
 
 fn step_pattern_states(
-    rule_id: &str,
+    ctx: &EvalContext<'_>,
     source: &BTreeMap<VarBindings, Vec<usize>>,
     dest: &mut BTreeMap<VarBindings, Vec<usize>>,
     used_states: &mut usize,
     pat: &Pattern,
-    seg: &Segment,
+    seg_idx: usize,
     focus_dist: usize,
 ) -> Result<(), EngineError> {
+    let seg = &ctx.snapshot[seg_idx];
+    let syl = ctx.syllable_of(seg_idx);
     for (bindings, key) in source {
-        charge_dp_states(rule_id, used_states, 1)?;
+        charge_dp_states(ctx.rule_id, used_states, 1)?;
         let mut trial = bindings.clone();
-        if pat.matches_with_bindings(seg, &mut trial) {
+        if pat.matches_with_bindings_in_syllable(seg, syl, &mut trial) {
             let mut next_key = key.clone();
             if trial.len() > bindings.len() {
                 next_key.push(focus_dist);
@@ -484,8 +625,7 @@ fn step_pattern_states(
 }
 
 fn match_left_context(
-    rule_id: &str,
-    snapshot: &[Segment],
+    ctx: &EvalContext<'_>,
     start: usize,
     left: &[ContextElement],
     initial_bindings: &VarBindings,
@@ -495,18 +635,16 @@ fn match_left_context(
         return Ok(vec![initial_bindings.clone()]);
     }
     if !context_has_unbound_vars(left, initial_bindings) {
-        return Ok(
-            if match_left_fast(snapshot, start, left, initial_bindings) {
-                vec![initial_bindings.clone()]
-            } else {
-                Vec::new()
-            },
-        );
+        return Ok(if match_left_fast(ctx, start, left, initial_bindings) {
+            vec![initial_bindings.clone()]
+        } else {
+            Vec::new()
+        });
     }
 
-    let n = snapshot.len();
+    let n = ctx.snapshot.len();
     let mut reachable: Vec<BTreeMap<VarBindings, Vec<usize>>> = vec![BTreeMap::new(); n + 1];
-    charge_dp_states(rule_id, used_states, 1)?;
+    charge_dp_states(ctx.rule_id, used_states, 1)?;
     reachable[start].insert(initial_bindings.clone(), Vec::new());
     let mut boundary_bindings = BTreeMap::new();
     let mut boundary_reached = false;
@@ -526,6 +664,19 @@ fn match_left_context(
                 }
                 boundary_reached = true;
             }
+            ContextElement::SyllableBoundary => {
+                let mut any = false;
+                for (idx, slot) in reachable.iter_mut().enumerate() {
+                    if !ctx.is_boundary(idx) {
+                        slot.clear();
+                    } else if !slot.is_empty() {
+                        any = true;
+                    }
+                }
+                if !any {
+                    return Ok(Vec::new());
+                }
+            }
             ContextElement::Segment(pat) => {
                 let mut next: Vec<BTreeMap<VarBindings, Vec<usize>>> = vec![BTreeMap::new(); n + 1];
                 let mut any = false;
@@ -535,12 +686,12 @@ fn match_left_context(
                     }
                     let dist = start.saturating_sub(idx);
                     step_pattern_states(
-                        rule_id,
+                        ctx,
                         &reachable[idx],
                         &mut next[idx - 1],
                         used_states,
                         pat,
-                        &snapshot[idx - 1],
+                        idx - 1,
                         dist,
                     )?;
                     if !next[idx - 1].is_empty() {
@@ -554,26 +705,26 @@ fn match_left_context(
             }
             ContextElement::Optional(pat) => {
                 let mut next = reachable.clone();
-                charge_dp_states(rule_id, used_states, reachable[0].len())?;
+                charge_dp_states(ctx.rule_id, used_states, reachable[0].len())?;
                 for idx in 1..=n {
                     if reachable[idx].is_empty() {
                         continue;
                     }
                     let dist = start.saturating_sub(idx);
                     step_pattern_states(
-                        rule_id,
+                        ctx,
                         &reachable[idx],
                         &mut next[idx - 1],
                         used_states,
                         pat,
-                        &snapshot[idx - 1],
+                        idx - 1,
                         dist,
                     )?;
                 }
                 reachable = next;
             }
             ContextElement::ZeroOrMore(pat) => {
-                charge_dp_states(rule_id, used_states, reachable[0].len())?;
+                charge_dp_states(ctx.rule_id, used_states, reachable[0].len())?;
                 for idx in (1..=n).rev() {
                     if reachable[idx].is_empty() {
                         continue;
@@ -581,12 +732,12 @@ fn match_left_context(
                     let dist = start.saturating_sub(idx);
                     let current_slot = reachable[idx].clone();
                     step_pattern_states(
-                        rule_id,
+                        ctx,
                         &current_slot,
                         &mut reachable[idx - 1],
                         used_states,
                         pat,
-                        &snapshot[idx - 1],
+                        idx - 1,
                         dist,
                     )?;
                 }
@@ -615,8 +766,7 @@ fn match_left_context(
 }
 
 fn match_right_context(
-    rule_id: &str,
-    snapshot: &[Segment],
+    ctx: &EvalContext<'_>,
     end: usize,
     right: &[ContextElement],
     initial_bindings: &VarBindings,
@@ -626,13 +776,14 @@ fn match_right_context(
         return Ok(Some(initial_bindings.clone()));
     }
     if !context_has_unbound_vars(right, initial_bindings) {
-        return Ok(match_right_fast(snapshot, end, right, initial_bindings)
-            .then(|| initial_bindings.clone()));
+        return Ok(
+            match_right_fast(ctx, end, right, initial_bindings).then(|| initial_bindings.clone())
+        );
     }
 
-    let n = snapshot.len();
+    let n = ctx.snapshot.len();
     let mut reachable: Vec<BTreeMap<VarBindings, Vec<usize>>> = vec![BTreeMap::new(); n + 1];
-    charge_dp_states(rule_id, used_states, 1)?;
+    charge_dp_states(ctx.rule_id, used_states, 1)?;
     reachable[end].insert(initial_bindings.clone(), Vec::new());
     let mut boundary_bindings = BTreeMap::new();
     let mut boundary_reached = false;
@@ -652,6 +803,19 @@ fn match_right_context(
                 }
                 boundary_reached = true;
             }
+            ContextElement::SyllableBoundary => {
+                let mut any = false;
+                for (idx, slot) in reachable.iter_mut().enumerate() {
+                    if !ctx.is_boundary(idx) {
+                        slot.clear();
+                    } else if !slot.is_empty() {
+                        any = true;
+                    }
+                }
+                if !any {
+                    return Ok(None);
+                }
+            }
             ContextElement::Segment(pat) => {
                 let mut next: Vec<BTreeMap<VarBindings, Vec<usize>>> = vec![BTreeMap::new(); n + 1];
                 let mut any = false;
@@ -661,12 +825,12 @@ fn match_right_context(
                     }
                     let dist = idx.saturating_sub(end);
                     step_pattern_states(
-                        rule_id,
+                        ctx,
                         &reachable[idx],
                         &mut next[idx + 1],
                         used_states,
                         pat,
-                        &snapshot[idx],
+                        idx,
                         dist,
                     )?;
                     if !next[idx + 1].is_empty() {
@@ -680,26 +844,26 @@ fn match_right_context(
             }
             ContextElement::Optional(pat) => {
                 let mut next = reachable.clone();
-                charge_dp_states(rule_id, used_states, reachable[n].len())?;
+                charge_dp_states(ctx.rule_id, used_states, reachable[n].len())?;
                 for idx in 0..n {
                     if reachable[idx].is_empty() {
                         continue;
                     }
                     let dist = idx.saturating_sub(end);
                     step_pattern_states(
-                        rule_id,
+                        ctx,
                         &reachable[idx],
                         &mut next[idx + 1],
                         used_states,
                         pat,
-                        &snapshot[idx],
+                        idx,
                         dist,
                     )?;
                 }
                 reachable = next;
             }
             ContextElement::ZeroOrMore(pat) => {
-                charge_dp_states(rule_id, used_states, reachable[n].len())?;
+                charge_dp_states(ctx.rule_id, used_states, reachable[n].len())?;
                 for idx in 0..n {
                     if reachable[idx].is_empty() {
                         continue;
@@ -707,12 +871,12 @@ fn match_right_context(
                     let dist = idx.saturating_sub(end);
                     let current_slot = reachable[idx].clone();
                     step_pattern_states(
-                        rule_id,
+                        ctx,
                         &current_slot,
                         &mut reachable[idx + 1],
                         used_states,
                         pat,
-                        &snapshot[idx],
+                        idx,
                         dist,
                     )?;
                 }
@@ -2203,6 +2367,306 @@ mod tests {
                 limit: MAX_CONTEXT_STATES,
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn syllable_boundaries_predicates_dynamic_resyllabification_and_latin_stress()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::engine::{ConstrainedPattern, PatternBase, SegmentMutation};
+        use crate::phonology::{
+            FeatureField, FeatureVar, StressMatch, StressUpdate, SyllableMatch, SyllableWeight,
+        };
+
+        let mut inv = m5_inventory()?;
+        inv.insert(
+            "l",
+            FeatureBundle::consonant(Manner::Lateral, Place::Alveolar, true),
+        )?;
+        inv.insert(
+            "ʔ",
+            FeatureBundle::consonant(Manner::Stop, Place::Glottal, false),
+        )?;
+        inv.insert(
+            "iː",
+            FeatureBundle::vowel(Height::High, Backness::Front, false).with_long(true),
+        )?;
+        inv.insert(
+            "eː",
+            FeatureBundle::vowel(Height::MidHigh, Backness::Front, false).with_long(true),
+        )?;
+
+        // 1. Open syllable raising via `_ .` vs closed syllable blocking.
+        let open_a_to_e = Rule::new(
+            "R_OPEN_A",
+            "a > e / _ .",
+            vec![Pattern::Literal("a".to_owned())],
+            vec![ReplacementItem::Literal("e".to_owned())],
+            vec![],
+            vec![ContextElement::SyllableBoundary],
+            ApplicationMode::Simultaneous,
+        )?;
+        assert_eq!(
+            apply_rule(&Word::from_spaced("p a t r a", &inv)?, &open_a_to_e, &inv)?.to_spaced(),
+            "p e t r e"
+        );
+        assert_eq!(
+            apply_rule(&Word::from_spaced("p a s t a", &inv)?, &open_a_to_e, &inv)?.to_spaced(),
+            "p a s t e"
+        );
+
+        // 2. Syllable-boundary anchored epenthesis: insert glottal stop before onsetless vowel.
+        let glottal_onset = Rule::new(
+            "R_GLOTTAL",
+            "∅ > ʔ / . _ V",
+            vec![],
+            vec![ReplacementItem::Literal("ʔ".to_owned())],
+            vec![ContextElement::SyllableBoundary],
+            vec![ContextElement::Segment(Pattern::Features(
+                FeaturePattern::new().with_manner(Manner::Vowel),
+            ))],
+            ApplicationMode::Simultaneous,
+        )?;
+        assert_eq!(
+            apply_rule(&Word::from_spaced("a e", &inv)?, &glottal_onset, &inv)?.to_spaced(),
+            "ʔ a ʔ e"
+        );
+
+        // 3. Dynamic re-syllabification in LeftToRight mode:
+        // Deleting coda `s` in `p a s t a` is tested by deleting any consonant in closed coda
+        // followed by a rule or single LeftToRight rule where an earlier rewrite changes a later
+        // syllable: delete coda `s` only in a closed syllable, and test RightToLeft vs Simultaneous
+        // on `a s s a` (`as.sa`):
+        // - `Simultaneous` (`s > ∅ / _ .`): only the first `s` is at syllable boundary (`as.sa`) -> `a s a`.
+        // - `LeftToRight` (`s > ∅ / _ .`): deletes first `s` -> `a.sa`; second `s` is onset -> `a s a`.
+        // - `LeftToRight` (`a > e` in open syllable vs `s > ∅`): test `s > ∅ / _ .` on `a s t a`:
+        //   after deleting coda `s`, `a s t a` -> `a t a`!
+        let coda_s_drop = Rule::new(
+            "R_CODA_S",
+            "s > ∅ / _ .",
+            vec![Pattern::Literal("s".to_owned())],
+            vec![],
+            vec![],
+            vec![ContextElement::SyllableBoundary],
+            ApplicationMode::LeftToRight,
+        )?;
+        assert_eq!(
+            apply_rule(&Word::from_spaced("p a s t a", &inv)?, &coda_s_drop, &inv)?.to_spaced(),
+            "p a t a"
+        );
+        // Word-initial `s` is an onset, not at `_ .`, so `s t a` is unchanged.
+        assert_eq!(
+            apply_rule(&Word::from_spaced("s t a", &inv)?, &coda_s_drop, &inv)?.to_spaced(),
+            "s t a"
+        );
+
+        // Dynamic re-syllabification within a single directional pass:
+        // Rule `RightToLeft`: `t > ∅ / _ .` on `a t t a` (`at.ta` -> deletes coda `t` -> `a.ta`),
+        // and on `a t t t a` (`att.ta`): RightToLeft sees `t` at index 2 (coda boundary `_ .`),
+        // deletes it -> `at.ta`, re-syllabifies so index 1 `t` is now at `_ .` and deletes it too!
+        // Meanwhile `Simultaneous` only sees index 2 at `_ .` and leaves `a t t a`.
+        let rtl_coda_t = Rule::new(
+            "R_RTL_CODA_T",
+            "t > ∅ / _ . (RTL)",
+            vec![Pattern::Literal("t".to_owned())],
+            vec![],
+            vec![],
+            vec![ContextElement::SyllableBoundary],
+            ApplicationMode::RightToLeft,
+        )?;
+        let sim_coda_t = Rule::new(
+            "R_SIM_CODA_T",
+            "t > ∅ / _ . (SIM)",
+            vec![Pattern::Literal("t".to_owned())],
+            vec![],
+            vec![],
+            vec![ContextElement::SyllableBoundary],
+            ApplicationMode::Simultaneous,
+        )?;
+        let attta = Word::from_spaced("a t t t a", &inv)?;
+        assert_eq!(
+            apply_rule(&attta, &sim_coda_t, &inv)?.to_spaced(),
+            "a t t a"
+        );
+        assert_eq!(apply_rule(&attta, &rtl_coda_t, &inv)?.to_spaced(), "a t a");
+
+        // 4. `.` combined with alpha variables in DP path:
+        // Assimilate nasal across syllable boundary `.` to following onset stop place.
+        let nasal_syl_assim = Rule::new(
+            "R_NASAL_SYL_ALPHA",
+            "Nasal assimilates to stop across syllable boundary",
+            vec![Pattern::Features(
+                FeaturePattern::new().with_manner(Manner::Nasal),
+            )],
+            vec![ReplacementItem::Mutate {
+                source_index: 0,
+                mutation: SegmentMutation::new()
+                    .with_var(FeatureVar::same(FeatureField::Place, "α")),
+            }],
+            vec![],
+            vec![
+                ContextElement::SyllableBoundary,
+                ContextElement::Segment(Pattern::Constrained(
+                    ConstrainedPattern::new(PatternBase::Features(
+                        FeaturePattern::new().with_manner(Manner::Stop),
+                    ))
+                    .with_var(FeatureVar::same(FeatureField::Place, "α")),
+                )),
+            ],
+            ApplicationMode::Simultaneous,
+        )?;
+        assert_eq!(
+            apply_rule(&Word::from_spaced("a n k a", &inv)?, &nasal_syl_assim, &inv)?.to_spaced(),
+            "a ŋ k a"
+        );
+
+        // 5. Words with no syllabic segments never match `.` or `+open`/`+heavy`.
+        let no_vowels = Word::from_spaced("p t", &inv)?;
+        let open_any = Rule::new(
+            "R_OPEN_ANY",
+            "Any segment in open syllable > a",
+            vec![Pattern::Constrained(
+                ConstrainedPattern::new(PatternBase::Features(FeaturePattern::new()))
+                    .with_syllable(SyllableMatch::new().with_open(true)),
+            )],
+            vec![ReplacementItem::Literal("a".to_owned())],
+            vec![],
+            vec![],
+            ApplicationMode::Simultaneous,
+        )?;
+        assert_eq!(apply_rule(&no_vowels, &open_any, &inv)?, no_vowels);
+        assert_eq!(apply_rule(&no_vowels, &glottal_onset, &inv)?, no_vowels);
+
+        // 6. Classical Latin penultimate stress law expressed with standard `Rule`s.
+        let c_pat = Pattern::Features(FeaturePattern::new().with_syllabic(false));
+        let syl_pat = Pattern::Features(FeaturePattern::new().with_syllabic(true));
+        let stressed_syl = Pattern::Constrained(
+            ConstrainedPattern::new(PatternBase::Features(
+                FeaturePattern::new().with_syllabic(true),
+            ))
+            .with_stress(StressMatch::Stressed),
+        );
+        let heavy_syl = Pattern::Constrained(
+            ConstrainedPattern::new(PatternBase::Features(
+                FeaturePattern::new().with_syllabic(true),
+            ))
+            .with_syllable(SyllableMatch::new().with_weight(SyllableWeight::Heavy)),
+        );
+        let light_syl = Pattern::Constrained(
+            ConstrainedPattern::new(PatternBase::Features(
+                FeaturePattern::new().with_syllabic(true),
+            ))
+            .with_syllable(SyllableMatch::new().with_weight(SyllableWeight::Light)),
+        );
+        let set_primary = vec![ReplacementItem::Mutate {
+            source_index: 0,
+            mutation: SegmentMutation::new().with_stress(StressUpdate::Set(Stress::Primary)),
+        }];
+        let latin_stress_rules = vec![
+            Rule::new(
+                "stress_reset",
+                "Clear existing stress",
+                vec![stressed_syl],
+                vec![ReplacementItem::Mutate {
+                    source_index: 0,
+                    mutation: SegmentMutation::new()
+                        .with_stress(StressUpdate::Set(Stress::Unstressed)),
+                }],
+                vec![],
+                vec![],
+                ApplicationMode::Simultaneous,
+            )?,
+            Rule::new(
+                "stress_mono",
+                "Monosyllable stress",
+                vec![syl_pat.clone()],
+                set_primary.clone(),
+                vec![
+                    ContextElement::WordBoundary,
+                    ContextElement::ZeroOrMore(c_pat.clone()),
+                ],
+                vec![
+                    ContextElement::ZeroOrMore(c_pat.clone()),
+                    ContextElement::WordBoundary,
+                ],
+                ApplicationMode::Simultaneous,
+            )?,
+            Rule::new(
+                "stress_disyllable",
+                "Disyllable penultimate stress",
+                vec![syl_pat.clone()],
+                set_primary.clone(),
+                vec![
+                    ContextElement::WordBoundary,
+                    ContextElement::ZeroOrMore(c_pat.clone()),
+                ],
+                vec![
+                    ContextElement::ZeroOrMore(c_pat.clone()),
+                    ContextElement::SyllableBoundary,
+                    ContextElement::ZeroOrMore(c_pat.clone()),
+                    ContextElement::Segment(syl_pat.clone()),
+                    ContextElement::ZeroOrMore(c_pat.clone()),
+                    ContextElement::WordBoundary,
+                ],
+                ApplicationMode::Simultaneous,
+            )?,
+            Rule::new(
+                "stress_heavy_penult",
+                "Heavy penultimate stress",
+                vec![heavy_syl],
+                set_primary.clone(),
+                vec![],
+                vec![
+                    ContextElement::ZeroOrMore(c_pat.clone()),
+                    ContextElement::SyllableBoundary,
+                    ContextElement::ZeroOrMore(c_pat.clone()),
+                    ContextElement::Segment(syl_pat.clone()),
+                    ContextElement::ZeroOrMore(c_pat.clone()),
+                    ContextElement::WordBoundary,
+                ],
+                ApplicationMode::Simultaneous,
+            )?,
+            Rule::new(
+                "stress_antepenult",
+                "Antepenultimate stress when penult is light",
+                vec![syl_pat.clone()],
+                set_primary,
+                vec![],
+                vec![
+                    ContextElement::ZeroOrMore(c_pat.clone()),
+                    ContextElement::SyllableBoundary,
+                    ContextElement::ZeroOrMore(c_pat.clone()),
+                    ContextElement::Segment(light_syl),
+                    ContextElement::ZeroOrMore(c_pat.clone()),
+                    ContextElement::SyllableBoundary,
+                    ContextElement::ZeroOrMore(c_pat.clone()),
+                    ContextElement::Segment(syl_pat),
+                    ContextElement::ZeroOrMore(c_pat),
+                    ContextElement::WordBoundary,
+                ],
+                ApplicationMode::Simultaneous,
+            )?,
+        ];
+
+        let latin_cases = [
+            ("r eː k s", "r ˈeː k s"),
+            ("a m a t", "ˈa m a t"),
+            ("a m iː k u s", "a m ˈiː k u s"),
+            ("f e n e s t r a", "f e n ˈe s t r a"),
+            ("i n t e g r u m", "ˈi n t e g r u m"),
+            ("k a l i d u m", "k ˈa l i d u m"),
+            // Stress shift: erroneous stress on final vowel is reset and reassigned cleanly.
+            ("k a l i d ˈu m", "k ˈa l i d u m"),
+        ];
+        for (input, expected) in latin_cases {
+            let word = Word::from_spaced(input, &inv)?;
+            let derived = derive(&word, &latin_stress_rules, &inv)?;
+            assert_eq!(
+                derived.final_word().to_spaced(),
+                expected,
+                "Latin stress mismatch for {input}"
+            );
+        }
         Ok(())
     }
 }
